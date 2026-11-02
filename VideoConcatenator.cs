@@ -64,6 +64,8 @@ public class VideoConcatenator
     private bool _enableAutoCaption = false;
     private CaptionModels.Selection _captionModel;
     private string _captionInstruction = "";
+    /// <summary>Image the last section ends on, or null when the last section ends freely.</summary>
+    private Image _finalEndImage = null;
 
     public VideoConcatenator(WorkflowGenerator generator)
     {
@@ -74,6 +76,12 @@ public class VideoConcatenator
     {
         _sections = sections;
         _sectionPrompts = sectionPrompts ?? [];
+        return this;
+    }
+
+    public VideoConcatenator SetFinalEndImage(Image image)
+    {
+        _finalEndImage = image;
         return this;
     }
 
@@ -286,6 +294,7 @@ public class VideoConcatenator
             long sectionSeed = baseSeed + i + 1000;
             double? sectionCfg = baseCfg;
             int sectionSteps = baseSteps;
+            Image sectionEndImage = i == _sections.Count - 1 ? _finalEndImage : null;
 
             if (_enableAutoCaption)
             {
@@ -295,7 +304,7 @@ public class VideoConcatenator
 
                 WGNodeData newVideo = GenerateContinuationSection(
                     continuationModel, previousVideo, frames, videoFps ?? 24, sectionSteps, sectionCfg,
-                    width, height, widthArr, heightArr, prompt, negPrompt, sectionSeed, i, refine
+                    width, height, widthArr, heightArr, prompt, negPrompt, sectionSeed, i, refine, sectionEndImage
                 );
 
                 // Find CLIPTextEncode's clip and LTXVConditioning's positive
@@ -363,7 +372,7 @@ public class VideoConcatenator
 
                 WGNodeData newVideo = GenerateContinuationSection(
                     continuationModel, previousVideo, frames, videoFps ?? 24, sectionSteps, sectionCfg,
-                    width, height, widthArr, heightArr, prompt, negPrompt, sectionSeed, i, refine
+                    width, height, widthArr, heightArr, prompt, negPrompt, sectionSeed, i, refine, sectionEndImage
                 );
 
                 Logs.Info($"[VideoConcat] Section {i} generated: Frames={newVideo.Frames}, DataType={newVideo.DataType}");
@@ -398,7 +407,9 @@ public class VideoConcatenator
                 WGNodeData previousChunk = videoChunks[i - 1];
                 WGNodeData currentChunk = videoChunks[i];
                 JArray refFrames = ExtractLastFrames(previousChunk.Path, _overlapFrames);
-                JArray colorMatched = ApplyColorMatching(currentChunk.Path, refFrames, _colorStrength, _overlapFrames);
+                // A constant correction would pull the last frame away from the Final End Image, so it fades out instead.
+                string colorMode = i == videoChunks.Count - 1 && _finalEndImage is not null ? "fade_out" : "constant";
+                JArray colorMatched = ApplyColorMatching(currentChunk.Path, refFrames, _colorStrength, _overlapFrames, colorMode);
                 videoChunks[i] = currentChunk.WithPath(colorMatched);
             }
         }
@@ -467,7 +478,8 @@ public class VideoConcatenator
         string negPrompt,
         long seed,
         int sectionIndex,
-        ContinuationRefineInfo refine)
+        ContinuationRefineInfo refine,
+        Image endImage)
     {
         // Extract the last N frames of the previous video as input for continuation
         string frameCountNode = _generator.CreateNode("SwarmCountFrames", new JObject()
@@ -524,7 +536,8 @@ public class VideoConcatenator
             Seed = seed,
             BatchIndex = 0,
             BatchLen = _overlapFrames,
-            ContextID = T2IParamInput.SectionID_Video
+            ContextID = T2IParamInput.SectionID_Video,
+            VideoEndImage = endImage
         };
 
         // For LTXV1 models only, replace the standard VAE decode node with LTXVTiledVAEDecode.
@@ -685,13 +698,19 @@ public class VideoConcatenator
             });
             latent = latent.WithPath([upscaled, 0]);
             // The section's keyframe latent was encoded at the base resolution, replace it with one matching the upscaled latent.
-            string keyframes = _generator.CreateNode("SwarmMiniMaxH3AddKeyframes", new JObject()
+            JObject keyframeInputs = new()
             {
                 ["vae"] = vae.Path,
                 ["latent"] = latent.Path,
                 ["conditioning"] = pos,
                 ["first_frame"] = firstFrame
-            });
+            };
+            // This node replaces the section's keyframes, so the end frame has to be passed again.
+            if (genInfo.VideoEndImage is not null)
+            {
+                keyframeInputs["last_frame"] = LoadFinalEndImage(genInfo.VideoEndImage);
+            }
+            string keyframes = _generator.CreateNode("SwarmMiniMaxH3AddKeyframes", keyframeInputs);
             pos = [keyframes, 0];
         }
         else if (compatId == T2IModelClassSorter.CompatLtxv2.ID)
@@ -725,6 +744,23 @@ public class VideoConcatenator
                 ["bypass"] = false
             });
             latent = latent.WithPath([anchored, 0], WGNodeData.DT_LATENT_VIDEO);
+            // LTXVCropGuides dropped the end frame guide of the first pass, so the refine pass needs its own.
+            if (genInfo.VideoEndImage is not null && refine.StartStep < refine.Steps)
+            {
+                string endGuide = _generator.CreateNode("LTXVAddGuide", new JObject()
+                {
+                    ["positive"] = pos,
+                    ["negative"] = neg,
+                    ["vae"] = vae.Path,
+                    ["latent"] = latent.Path,
+                    ["image"] = LoadFinalEndImage(genInfo.VideoEndImage),
+                    ["frame_idx"] = -1,
+                    ["strength"] = 1
+                });
+                pos = [endGuide, 0];
+                neg = [endGuide, 1];
+                latent = latent.WithPath([endGuide, 2], WGNodeData.DT_LATENT_VIDEO);
+            }
         }
         else
         {
@@ -772,6 +808,12 @@ public class VideoConcatenator
         result.Height = refine.Height;
         Logs.Info($"[VideoConcat] Section {sectionIndex}: latent upscaled to {refine.Width}x{refine.Height} and refined ({refine.Steps - refine.StartStep} steps)");
         return result;
+    }
+
+    /// <summary>Loads the Final End Image for a refine pass, returning the node path of the image.</summary>
+    private JArray LoadFinalEndImage(Image image)
+    {
+        return _generator.LoadImage(image, "${finalendimage}", false).Path;
     }
 
     private JArray GetWidthNode()
@@ -839,7 +881,7 @@ public class VideoConcatenator
         return [extractNode, 0];
     }
 
-    private JArray ApplyColorMatching(JArray currentVideo, JArray referenceVideo, double strength, int sourceFrames)
+    private JArray ApplyColorMatching(JArray currentVideo, JArray referenceVideo, double strength, int sourceFrames, string mode)
     {
         string colorMatchNode = _generator.CreateNode("VideoColorMatch", new JObject()
         {
@@ -847,7 +889,7 @@ public class VideoConcatenator
             ["reference"] = referenceVideo,
             ["strength"] = strength,
             ["blend_frames"] = 0,
-            ["mode"] = "constant",
+            ["mode"] = mode,
             ["source_frames"] = sourceFrames
         });
         return [colorMatchNode, 0];
@@ -947,6 +989,14 @@ public class VideoConcatenator
     }
 
     /// <summary>True if core's CreateImageToVideo feeds all BatchLen frames as the start (Wan), instead of only the first one.</summary>
+    /// <summary>Returns true when core's Image To Video code conditions this model on an end frame.</summary>
+    public static bool SupportsEndImage(T2IModel model)
+    {
+        string compatClass = model?.ModelClass?.CompatClass?.ID ?? "";
+        return compatClass == T2IModelClassSorter.CompatLtxv.ID || compatClass == T2IModelClassSorter.CompatLtxv2.ID || compatClass == T2IModelClassSorter.CompatMiniMaxH3.ID
+            || compatClass == "wan-21-14b" || compatClass == "wan-21-1_3b" || model?.ModelClass?.ID == "wan-2_2-image2video-14b";
+    }
+
     public static bool UsesMultiFrameStart(T2IModel model)
     {
         string compatClass = model?.ModelClass?.CompatClass?.ID ?? "";

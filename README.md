@@ -80,6 +80,14 @@ Durations in frames for each video section (including the first), separated by c
 - Example: `25,30,25` for 3 sections
 - If empty, uses default Video Frames for all sections
 
+### Final End Image
+Image for the last section of the concatenated video to end on.
+- Requires Section Prompts. For a single video, use `Video End Image`.
+- `Video End Image` still applies to video 1 only, so the two can be combined: video 1 ends on one image and the last section on another.
+- Supported by LTX-Video, LTX-Video 2, MiniMax H3, Wan 2.1 and Wan 2.2 14B. Other models stop with an error instead of ignoring the image.
+- It is a conditioning, so the last frame gets close to the image but may not be identical.
+- With color matching enabled, the last section's correction fades out so the last frame keeps the model's colors.
+
 ### Transition Settings
 - **Transition Frames**: 1-60 frames (default: 12)
 - **Color Match Strength**: 0.0-1.0 (default: 0.5)

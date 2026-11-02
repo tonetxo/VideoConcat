@@ -75,6 +75,7 @@ src/Extensions/VideoConcat/
 |-----------|------|---------|-------------|
 | `Section Prompts` | string | "" | Prompts para videos 2+, separados por `\|\|\|` |
 | `Section Durations` | string | "" | Frames por sección (incluye video 1) |
+| `Final End Image` | Image | null | Imagen en la que termina la última sección |
 | `Transition Frames` | int | 12 | Frames para crossfade entre secciones |
 | `Transition Mode` | string | "crossfade" | crossfade, fade_to_black, fade_to_white, dissolve |
 | `Frame Mode` | string | "exclude_overlap" | include_overlap (video + largo), exclude_overlap (largo combinado) |
@@ -137,6 +138,13 @@ src/Extensions/VideoConcat/
 - El conditioning I2V se re-ancla a la resolución escalada con el último frame original: H3 `SwarmMiniMaxH3AddKeyframes`,
   LTXV2 `LTXVCropGuides` + `LTXVImgToVideoInplace`, Hunyuan 1.5 reconstruye `HunyuanVideo15ImageToVideo`.
 - Requiere que el Extension Model sea de la misma clase que el modelo principal; el Refiner Model alternativo no se aplica.
+
+### Final End Image (v2.4.0)
+
+- `Video End Image` del core solo llega al vídeo 1 (`WorkflowGeneratorSteps.cs`), así que quedaba en la primera unión, no al final.
+- El parámetro `Final End Image` se pasa como `VideoEndImage` solo a la última sección. Modelos sin soporte (`SupportsEndImage`) lanzan error.
+- Color matching: la última sección usa `VideoColorMatch` en modo `fade_out` para no alejar el último frame de la imagen.
+- Refiner latente: H3 vuelve a pasar `last_frame` a `SwarmMiniMaxH3AddKeyframes`, porque el nodo reemplaza los keyframes. LTXV2 añade otro `LTXVAddGuide` tras `LTXVCropGuides`. Hunyuan 1.5 no soporta end frame.
 
 ### Auto Caption (v2.3.0)
 

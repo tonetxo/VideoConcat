@@ -14,6 +14,7 @@ public class VideoConcatExtension : Extension
 
     public static T2IRegisteredParam<string> VideoConcatSectionPrompts;
     public static T2IRegisteredParam<string> VideoConcatSectionDurations;
+    public static T2IRegisteredParam<Image> VideoConcatFinalEndImage;
     public static T2IRegisteredParam<int> VideoConcatTransitionFrames;
     public static T2IRegisteredParam<string> VideoConcatTransitionMode;
     public static T2IRegisteredParam<string> VideoConcatFrameMode;
@@ -103,6 +104,18 @@ public class VideoConcatExtension : Extension
                          "If empty, every section uses the frame count of the first generated video.\n" +
                          "If fewer durations than sections, the remaining sections use the first video's frame count.",
             Default: "",
+            Group: VideoConcatGroup,
+            OrderPriority: priority++,
+            FeatureFlag: "video",
+            DoNotPreview: true
+        ));
+
+        VideoConcatFinalEndImage = T2IParamTypes.Register<Image>(new T2IParamType(
+            Name: "Final End Image",
+            Description: "Image for the last section of the concatenated video to end on.\n" +
+                         "Requires Section Prompts. 'Video End Image' still only applies to video 1, so both can be used together.\n" +
+                         "Supported by LTX-Video, LTX-Video 2, MiniMax H3, Wan 2.1 and Wan 2.2 14B.",
+            Default: null,
             Group: VideoConcatGroup,
             OrderPriority: priority++,
             FeatureFlag: "video",
@@ -317,9 +330,14 @@ public class VideoConcatExtension : Extension
         {
             string promptsRaw = g.UserInput.Get(VideoConcatSectionPrompts, "") ?? "";
             string[] sectionPrompts = promptsRaw.Split(["|||"], StringSplitOptions.RemoveEmptyEntries);
-            
+            Image finalEndImage = g.UserInput.Get(VideoConcatFinalEndImage, null);
+
             if (sectionPrompts.Length == 0)
             {
+                if (finalEndImage is not null)
+                {
+                    throw new SwarmUserErrorException("Video Concatenation 'Final End Image' requires 'Section Prompts'. For a single video, use 'Video End Image'.");
+                }
                 return;
             }
 
@@ -330,6 +348,10 @@ public class VideoConcatExtension : Extension
 
             VideoConcatenator.ContinuationModelInfo modelInfo = VideoConcatenator.ResolveContinuationModel(g.UserInput, VideoConcatExtensionModel);
             T2IModel continuationModel = modelInfo.ContinuationModel;
+            if (finalEndImage is not null && !VideoConcatenator.SupportsEndImage(continuationModel))
+            {
+                throw new SwarmUserErrorException($"Video Concatenation 'Final End Image' is not supported by model '{continuationModel.Name}'. Use LTX-Video, LTX-Video 2, MiniMax H3, Wan 2.1 or Wan 2.2 14B.");
+            }
 
             string durationsRaw = g.UserInput.Get(VideoConcatSectionDurations, "") ?? "";
             int[] durations = ParseDurations(durationsRaw);
@@ -372,6 +394,7 @@ public class VideoConcatExtension : Extension
 
                 new VideoConcatenator(g)
                     .SetSections(sections, sectionPrompts)
+                    .SetFinalEndImage(finalEndImage)
                     .SetTransitionFrames(transitionFrames)
                     .SetTransitionMode(transitionMode)
                     .SetFrameMode(frameMode)

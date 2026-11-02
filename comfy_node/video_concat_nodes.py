@@ -15,7 +15,7 @@ import wave
 from PIL import Image
 
 
-__version__ = "2.3.0"
+__version__ = "2.4.0"
 
 
 def _get_ffmpeg_path():
@@ -91,10 +91,10 @@ class VideoColorMatch:
             },
             "optional": {
                 "mode": (
-                    ["decay", "constant"],
+                    ["decay", "constant", "fade_out"],
                     {
                         "default": "decay",
-                        "tooltip": "decay: per-frame match fading out over 'blend_frames'. constant: one correction, measured on the first 'source_frames' of the video against the reference, applied to every frame.",
+                        "tooltip": "decay: per-frame match fading out over 'blend_frames'. constant: one correction, measured on the first 'source_frames' of the video against the reference, applied to every frame. fade_out: same correction as constant, fading linearly to none on the last frame.",
                     },
                 ),
                 "source_frames": (
@@ -122,13 +122,16 @@ class VideoColorMatch:
         ref_mean = ref_flat.mean(dim=0).reshape(1, 1, 1, -1)
         ref_std = ref_flat.std(dim=0).clamp(min=0.01).reshape(1, 1, 1, -1)
 
-        if mode == "constant":
+        if mode in ("constant", "fade_out"):
             src = video[: max(1, min(source_frames, video.shape[0]))]
             src_flat = src.reshape(-1, src.shape[-1])
             src_mean = src_flat.mean(dim=0).reshape(1, 1, 1, -1)
             src_std = src_flat.std(dim=0).clamp(min=0.01).reshape(1, 1, 1, -1)
             matched = (video - src_mean) / src_std * ref_std + ref_mean
-            result = video * (1 - strength) + matched * strength
+            weight = strength
+            if mode == "fade_out":
+                weight = torch.linspace(strength, 0.0, video.shape[0], device=video.device, dtype=video.dtype).view(-1, 1, 1, 1)
+            result = video * (1 - weight) + matched * weight
             return (torch.clamp(result, 0.0, 1.0),)
 
         vid_mean = video.mean(dim=(1, 2), keepdim=True)

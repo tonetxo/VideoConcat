@@ -299,6 +299,13 @@ class TestSeamFixes:
         shift_last = (video[-1] - result[-1]).mean()
         assert abs(shift_first - shift_last) < 0.05
 
+    def test_color_match_fade_out_leaves_last_frame_untouched(self):
+        ref = make_video(frames=1, seed=5) * 0.5
+        video = torch.cat([ref * 0 + ref, make_video(frames=20, seed=6) * 0.5]) + 0.3
+        result = VideoColorMatch().match_colors(video, ref, 1.0, mode="fade_out", source_frames=1)[0]
+        torch.testing.assert_close(result[0], ref[0].clamp(0, 1), atol=1e-4, rtol=1e-4)
+        torch.testing.assert_close(result[-1], video[-1].clamp(0, 1), atol=1e-6, rtol=1e-5)
+
     def test_single_frame_overlap_drops_duplicate_frame(self):
         a = make_video(frames=10, seed=1)
         b = torch.cat([a[-1:], make_video(frames=9, seed=2)])
