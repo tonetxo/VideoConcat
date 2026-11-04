@@ -88,6 +88,12 @@ Image for the last section of the concatenated video to end on.
 - It is a conditioning, so the last frame gets close to the image but may not be identical.
 - With color matching enabled, the last section's correction fades out so the last frame keeps the model's colors.
 
+### H3 Guide Frames
+MiniMax H3 only. Anchors the last frames of the previous section at the start of each continuation, through ComfyUI's `MiniMaxH3AddGuide`, so the model sees the motion instead of a still frame.
+- Valid lengths are `5, 22, 39, ...` (`17k + 5`), other values round down. `22` is about 0.9 seconds. `0` (default) anchors a single frame, as before.
+- The anchored frames are also the crossfade between sections, replacing `Transition Frames`. Each join shortens the video by this amount.
+- It conditions the model, so the anchored frames get close to the originals but are not copied exactly. Works with the Refiner latent upscale and `Final End Image`.
+
 ### Transition Settings
 - **Transition Frames**: 1-60 frames (default: 12)
 - **Color Match Strength**: 0.0-1.0 (default: 0.5)

@@ -76,6 +76,7 @@ src/Extensions/VideoConcat/
 | `Section Prompts` | string | "" | Prompts para videos 2+, separados por `\|\|\|` |
 | `Section Durations` | string | "" | Frames por sección (incluye video 1) |
 | `Final End Image` | Image | null | Imagen en la que termina la última sección |
+| `H3 Guide Frames` | int | 0 | Solo MiniMax H3: frames de la sección anterior anclados al inicio de cada continuación (5, 22, 39...) |
 | `Transition Frames` | int | 12 | Frames para crossfade entre secciones |
 | `Transition Mode` | string | "crossfade" | crossfade, fade_to_black, fade_to_white, dissolve |
 | `Frame Mode` | string | "exclude_overlap" | include_overlap (video + largo), exclude_overlap (largo combinado) |
@@ -145,6 +146,14 @@ src/Extensions/VideoConcat/
 - El parámetro `Final End Image` se pasa como `VideoEndImage` solo a la última sección. Modelos sin soporte (`SupportsEndImage`) lanzan error.
 - Color matching: la última sección usa `VideoColorMatch` en modo `fade_out` para no alejar el último frame de la imagen.
 - Refiner latente: H3 vuelve a pasar `last_frame` a `SwarmMiniMaxH3AddKeyframes`, porque el nodo reemplaza los keyframes. LTXV2 añade otro `LTXVAddGuide` tras `LTXVCropGuides`. Hunyuan 1.5 no soporta end frame.
+
+### H3 Guide Frames
+
+- Con H3 el keyframe de core (`SwarmMiniMaxH3AddKeyframes`) es de un solo frame, sin información de movimiento, y el solape es de 1 frame, así que cualquier diferencia se ve como un corte.
+- `H3 Guide Frames` (`17k+5`, 0 = desactivado) ancla los últimos N frames de la sección anterior con `MiniMaxH3AddGuide` en el frame 0, y `_overlapFrames` pasa a N: el crossfade, el color match y el audio ya usan ese valor.
+- `CreateImageToVideo` crea también el sampler, así que `ReplaceH3KeyframesWithGuide` reconecta el grafo después y elimina el nodo de keyframes. A core solo le llega un frame, porque sin referencias lo pasa al codificador de texto como imágenes.
+- El nodo de keyframes reemplaza los keyframes y las guías se codifican a la resolución base, así que el Refiner latente las rehace sobre el conditioning sin keyframes. `Final End Image` se ancla con otra guía en el frame -1.
+- Pendiente de validar con GPU, sobre todo con el modelo Ref: combinar guías y referencias no es un flujo oficial de ComfyUI.
 
 ### Auto Caption (v2.3.0)
 

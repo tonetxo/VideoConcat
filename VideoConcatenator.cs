@@ -66,6 +66,8 @@ public class VideoConcatenator
     private string _captionInstruction = "";
     /// <summary>Image the last section ends on, or null when the last section ends freely.</summary>
     private Image _finalEndImage = null;
+    /// <summary>Frames of the previous section anchored at the start of each MiniMax H3 continuation, or 0 to anchor a single frame.</summary>
+    private int _h3GuideFrames = 0;
 
     public VideoConcatenator(WorkflowGenerator generator)
     {
@@ -82,6 +84,12 @@ public class VideoConcatenator
     public VideoConcatenator SetFinalEndImage(Image image)
     {
         _finalEndImage = image;
+        return this;
+    }
+
+    public VideoConcatenator SetH3GuideFrames(int frames)
+    {
+        _h3GuideFrames = SnapH3GuideFrames(frames);
         return this;
     }
 
@@ -173,6 +181,18 @@ public class VideoConcatenator
         // so the continuation re-creates exactly one frame of the previous section. Feeding them the last N frames made the
         // continuation start from the N-th last frame, and the crossfade then blended two diverging motions (ghosting + jump).
         _overlapFrames = UsesMultiFrameStart(continuationModel) ? _transitionFrames : 1;
+        if (_h3GuideFrames > 0)
+        {
+            if (UsesH3Guide(continuationModel))
+            {
+                // The anchored clip makes the continuation re-create these frames, so they are a real overlap to crossfade.
+                _overlapFrames = _h3GuideFrames;
+            }
+            else
+            {
+                Logs.Warning($"[VideoConcat] 'H3 Guide Frames' only applies to MiniMax H3, ignored for '{continuationModel.Name}'");
+            }
+        }
         Logs.Info($"[VideoConcat] Overlap frames per seam: {_overlapFrames} (multi-frame start={UsesMultiFrameStart(continuationModel)})");
 
         WGNodeData currentMedia = _generator.CurrentMedia;
@@ -506,7 +526,29 @@ public class VideoConcatenator
         T2IModel videoSwapModel = _generator.UserInput.Get(T2IParamTypes.VideoSwapModel, null);
         double swapPercent = _generator.UserInput.Get(T2IParamTypes.VideoSwapPercent, 0.5);
 
-        WGNodeData inputForSection = previousVideo.WithPath(partialBatch);
+        bool useH3Guide = _h3GuideFrames > 0 && UsesH3Guide(videoModel);
+        JArray startFrames = partialBatch;
+        if (useH3Guide)
+        {
+            if (previousVideo.Frames is not null && previousVideo.Frames < _overlapFrames)
+            {
+                throw new SwarmUserErrorException($"'H3 Guide Frames' ({_overlapFrames}) is longer than section {sectionIndex}'s previous video ({previousVideo.Frames} frames).");
+            }
+            if (WorkflowGenerator.MiniMaxH3AlignFrames(frames) <= _overlapFrames)
+            {
+                throw new SwarmUserErrorException($"'H3 Guide Frames' ({_overlapFrames}) must be shorter than section {sectionIndex} ({frames} frames).");
+            }
+            // Core conditions on the input as images, so it only gets one frame. The whole clip goes through the guide below.
+            string startFrameNode = _generator.CreateNode("ImageFromBatch", new JObject()
+            {
+                ["image"] = partialBatch,
+                ["batch_index"] = 0,
+                ["length"] = 1
+            });
+            startFrames = [startFrameNode, 0];
+        }
+
+        WGNodeData inputForSection = previousVideo.WithPath(startFrames);
         inputForSection.Frames = frames;
         inputForSection.AttachedAudio = null;
 
@@ -535,7 +577,7 @@ public class VideoConcatenator
             Steps = steps,
             Seed = seed,
             BatchIndex = 0,
-            BatchLen = _overlapFrames,
+            BatchLen = useH3Guide ? 1 : _overlapFrames,
             ContextID = T2IParamInput.SectionID_Video,
             VideoEndImage = endImage
         };
@@ -546,6 +588,8 @@ public class VideoConcatenator
         string compatClass = videoModel?.ModelClass?.CompatClass?.ID ?? "";
         bool isLTXV1 = compatClass == "lightricks-ltx-video";
 
+        HashSet<string> nodesBefore = [.. _generator.Workflow.Properties().Select(p => p.Name)];
+
         try
         {
             _generator.CreateImageToVideo(genInfo);
@@ -554,11 +598,13 @@ public class VideoConcatenator
         {
         }
 
+        JArray h3BaseCond = useH3Guide ? ReplaceH3KeyframesWithGuide(genInfo, nodesBefore, partialBatch) : null;
+
         WGNodeData result = _generator.CurrentMedia;
 
         if (refine is not null)
         {
-            result = ApplyContinuationRefine(genInfo, result, partialBatch, refine, seed + 1, sectionIndex);
+            result = ApplyContinuationRefine(genInfo, result, partialBatch, refine, seed + 1, sectionIndex, h3BaseCond);
         }
 
         if (isLTXV1 && result.DataType == WGNodeData.DT_VIDEO && genInfo.Vae != null)
@@ -614,6 +660,67 @@ public class VideoConcatenator
         return result;
     }
 
+    /// <summary>Anchors a clip (and the end image, if any) on a MiniMax H3 conditioning, returning the new conditioning.</summary>
+    private JArray AddH3Guides(JArray cond, JToken vae, JToken latent, JArray guideFrames, Image endImage)
+    {
+        string guide = _generator.CreateNode("MiniMaxH3AddGuide", new JObject()
+        {
+            ["positive"] = cond,
+            ["vae"] = vae,
+            ["latent"] = latent,
+            ["image"] = guideFrames,
+            ["frame_idx"] = 0
+        });
+        if (endImage is null)
+        {
+            return [guide, 0];
+        }
+        string endGuide = _generator.CreateNode("MiniMaxH3AddGuide", new JObject()
+        {
+            ["positive"] = new JArray(guide, 0),
+            ["vae"] = vae,
+            ["latent"] = latent,
+            ["image"] = LoadFinalEndImage(endImage),
+            ["frame_idx"] = -1
+        });
+        return [endGuide, 0];
+    }
+
+    /// <summary>Swaps the single-frame keyframe nodes core created for this section with clip guides. Core creates the sampler in the same call, so it is rewired afterwards. Returns the conditioning without keyframes.</summary>
+    private JArray ReplaceH3KeyframesWithGuide(WorkflowGenerator.ImageToVideoGenInfo genInfo, HashSet<string> nodesBefore, JArray guideFrames)
+    {
+        List<JProperty> sectionNodes() => [.. _generator.Workflow.Properties().Where(p => !nodesBefore.Contains(p.Name))];
+        List<string> keyframeNodes = [.. sectionNodes().Where(p => $"{p.Value["class_type"]}" == "SwarmMiniMaxH3AddKeyframes").Select(p => p.Name)];
+        if (keyframeNodes.Count == 0)
+        {
+            throw new SwarmUserErrorException("'H3 Guide Frames' could not find the MiniMax H3 keyframes of a continuation section.");
+        }
+        JArray baseCond = null;
+        foreach (string keyframeNode in keyframeNodes)
+        {
+            JObject inputs = _generator.Workflow[keyframeNode]["inputs"] as JObject;
+            baseCond = inputs["conditioning"] as JArray;
+            JArray guided = AddH3Guides(baseCond, inputs["vae"], inputs["latent"], guideFrames, genInfo.VideoEndImage);
+            foreach (JProperty node in sectionNodes())
+            {
+                if (node.Value["inputs"] is not JObject nodeInputs)
+                {
+                    continue;
+                }
+                foreach (JProperty input in nodeInputs.Properties().ToList())
+                {
+                    if (input.Value is JArray link && link.Count == 2 && $"{link[0]}" == keyframeNode)
+                    {
+                        input.Value = new JArray(guided[0], guided[1]);
+                    }
+                }
+            }
+            _generator.Workflow.Remove(keyframeNode);
+            genInfo.PosCond = guided;
+        }
+        return baseCond;
+    }
+
     /// <summary>Settings of the core Refiner's latent-model upscale, mirrored on each continuation section.</summary>
     public record ContinuationRefineInfo(string UpscaleModel, int BaseWidth, int BaseHeight, int Width, int Height, int Steps, int StartStep, double Cfg, bool AddNoise);
 
@@ -664,7 +771,7 @@ public class VideoConcatenator
     }
 
     /// <summary>Latent-upscales a base-resolution continuation section and refines it, like the core Refiner step does for the first section.</summary>
-    private WGNodeData ApplyContinuationRefine(WorkflowGenerator.ImageToVideoGenInfo genInfo, WGNodeData decoded, JArray sourceFrames, ContinuationRefineInfo refine, long seed, int sectionIndex)
+    private WGNodeData ApplyContinuationRefine(WorkflowGenerator.ImageToVideoGenInfo genInfo, WGNodeData decoded, JArray sourceFrames, ContinuationRefineInfo refine, long seed, int sectionIndex, JArray h3BaseCond)
     {
         WGNodeData vae = genInfo.Vae;
         WGNodeData audioVae = _generator.CurrentAudioVae;
@@ -697,21 +804,29 @@ public class VideoConcatenator
                 ["height"] = refine.Height
             });
             latent = latent.WithPath([upscaled, 0]);
-            // The section's keyframe latent was encoded at the base resolution, replace it with one matching the upscaled latent.
-            JObject keyframeInputs = new()
+            if (h3BaseCond is not null)
             {
-                ["vae"] = vae.Path,
-                ["latent"] = latent.Path,
-                ["conditioning"] = pos,
-                ["first_frame"] = firstFrame
-            };
-            // This node replaces the section's keyframes, so the end frame has to be passed again.
-            if (genInfo.VideoEndImage is not null)
-            {
-                keyframeInputs["last_frame"] = LoadFinalEndImage(genInfo.VideoEndImage);
+                // Guides were encoded at the base resolution too, so they restart from the conditioning without keyframes.
+                pos = AddH3Guides(h3BaseCond, vae.Path, latent.Path, sourceFrames, genInfo.VideoEndImage);
             }
-            string keyframes = _generator.CreateNode("SwarmMiniMaxH3AddKeyframes", keyframeInputs);
-            pos = [keyframes, 0];
+            else
+            {
+                // The section's keyframe latent was encoded at the base resolution, replace it with one matching the upscaled latent.
+                JObject keyframeInputs = new()
+                {
+                    ["vae"] = vae.Path,
+                    ["latent"] = latent.Path,
+                    ["conditioning"] = pos,
+                    ["first_frame"] = firstFrame
+                };
+                // This node replaces the section's keyframes, so the end frame has to be passed again.
+                if (genInfo.VideoEndImage is not null)
+                {
+                    keyframeInputs["last_frame"] = LoadFinalEndImage(genInfo.VideoEndImage);
+                }
+                string keyframes = _generator.CreateNode("SwarmMiniMaxH3AddKeyframes", keyframeInputs);
+                pos = [keyframes, 0];
+            }
         }
         else if (compatId == T2IModelClassSorter.CompatLtxv2.ID)
         {
@@ -995,6 +1110,18 @@ public class VideoConcatenator
         string compatClass = model?.ModelClass?.CompatClass?.ID ?? "";
         return compatClass == T2IModelClassSorter.CompatLtxv.ID || compatClass == T2IModelClassSorter.CompatLtxv2.ID || compatClass == T2IModelClassSorter.CompatMiniMaxH3.ID
             || compatClass == "wan-21-14b" || compatClass == "wan-21-1_3b" || model?.ModelClass?.ID == "wan-2_2-image2video-14b";
+    }
+
+    /// <summary>True if the model can use 'H3 Guide Frames'.</summary>
+    public static bool UsesH3Guide(T2IModel model)
+    {
+        return model?.ModelClass?.CompatClass?.ID == T2IModelClassSorter.CompatMiniMaxH3.ID;
+    }
+
+    /// <summary>Rounds down to a length MiniMaxH3AddGuide accepts as a clip (17k + 5), or 0 for no clip.</summary>
+    public static int SnapH3GuideFrames(int frames)
+    {
+        return frames < 5 ? 0 : frames - (frames - 5) % 17;
     }
 
     public static bool UsesMultiFrameStart(T2IModel model)

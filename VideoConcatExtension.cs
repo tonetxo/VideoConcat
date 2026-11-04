@@ -15,6 +15,7 @@ public class VideoConcatExtension : Extension
     public static T2IRegisteredParam<string> VideoConcatSectionPrompts;
     public static T2IRegisteredParam<string> VideoConcatSectionDurations;
     public static T2IRegisteredParam<Image> VideoConcatFinalEndImage;
+    public static T2IRegisteredParam<int> VideoConcatH3GuideFrames;
     public static T2IRegisteredParam<int> VideoConcatTransitionFrames;
     public static T2IRegisteredParam<string> VideoConcatTransitionMode;
     public static T2IRegisteredParam<string> VideoConcatFrameMode;
@@ -116,6 +117,20 @@ public class VideoConcatExtension : Extension
                          "Requires Section Prompts. 'Video End Image' still only applies to video 1, so both can be used together.\n" +
                          "Supported by LTX-Video, LTX-Video 2, MiniMax H3, Wan 2.1 and Wan 2.2 14B.",
             Default: null,
+            Group: VideoConcatGroup,
+            OrderPriority: priority++,
+            FeatureFlag: "video",
+            DoNotPreview: true
+        ));
+
+        VideoConcatH3GuideFrames = T2IParamTypes.Register<int>(new T2IParamType(
+            Name: "H3 Guide Frames",
+            Description: "MiniMax H3 only. Anchors this many frames from the end of the previous section at the start of each continuation, so the model sees the motion instead of one still frame.\n" +
+                         "These frames also become the crossfade between sections, replacing 'Transition Frames', and each join shortens the video by this amount.\n" +
+                         "Valid lengths: 5, 22, 39, ... (other values round down). 22 is about 0.9 seconds. 0 disables it and anchors a single frame.",
+            Default: "0",
+            Min: 0,
+            Max: 107,
             Group: VideoConcatGroup,
             OrderPriority: priority++,
             FeatureFlag: "video",
@@ -395,6 +410,7 @@ public class VideoConcatExtension : Extension
                 new VideoConcatenator(g)
                     .SetSections(sections, sectionPrompts)
                     .SetFinalEndImage(finalEndImage)
+                    .SetH3GuideFrames(g.UserInput.Get(VideoConcatH3GuideFrames, 0))
                     .SetTransitionFrames(transitionFrames)
                     .SetTransitionMode(transitionMode)
                     .SetFrameMode(frameMode)

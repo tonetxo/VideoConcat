@@ -4,6 +4,28 @@ using Xunit;
 
 namespace VideoConcat.Tests;
 
+public class SnapH3GuideFramesTests
+{
+    [Theory]
+    [InlineData(0, 0)]
+    [InlineData(4, 0)]
+    [InlineData(5, 5)]
+    [InlineData(21, 5)]
+    [InlineData(22, 22)]
+    [InlineData(38, 22)]
+    [InlineData(39, 39)]
+    public void SnapsDownToClipLength(int frames, int expected)
+    {
+        Assert.Equal(expected, SnapH3GuideFrames(frames));
+    }
+
+    // Local copy of VideoConcatenator.SnapH3GuideFrames, like the other tests in this file.
+    private static int SnapH3GuideFrames(int frames)
+    {
+        return frames < 5 ? 0 : frames - (frames - 5) % 17;
+    }
+}
+
 public class ParseDurationsTests
 {
     [Fact]
