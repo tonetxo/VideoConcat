@@ -32,12 +32,6 @@ public class VideoConcatExtension : Extension
     public static T2IRegisteredParam<string> VideoConcatAutoCaptionModel;
     public static T2IRegisteredParam<string> VideoConcatAutoCaptionInstruction;
 
-    public override void OnPreInit()
-    {
-        ScriptFiles.Add("assets/video-concat.js");
-        StyleSheetFiles.Add("assets/video-concat.css");
-    }
-
     public override void OnInit()
     {
         Logs.Init("VideoConcat Extension initializing...");

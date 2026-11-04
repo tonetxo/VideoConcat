@@ -200,9 +200,6 @@ src/Extensions/VideoConcat/
 ├── VideoConcatExtension.csproj  # Project file
 ├── VideoConcatenator.cs         # Core concatenation logic
 ├── CaptionModels.cs             # Lists Ollama / llama.cpp vision models for Auto Caption
-├── assets/
-│   ├── video-concat.js          # Frontend UI
-│   └── video-concat.css         # Styling
 ├── comfy_node/
 │   ├── __init__.py              # Python init
 │   └── video_concat_nodes.py    # ComfyUI nodes
