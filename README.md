@@ -151,7 +151,6 @@ Toggle in the "Video Concatenation" parameter group to enable NVIDIA RTX Video S
 - **Disabled** (default): No upscaling, faster generation
 - **Warning**: RTX VSR is computationally expensive and will significantly increase generation time (frame-by-frame processing)
 - **Recommendation**: Use for final output only, not for previews
-- **Pair with Fast Save**: Highly recommended to enable "Enable Fast Save" when using RTX Upscale, as the output video will be 4x pixel resolution (2x width × 2x height)
 
 ### Parameters
 
@@ -163,34 +162,11 @@ Toggle in the "Video Concatenation" parameter group to enable NVIDIA RTX Video S
 
 The `comfyui_nvidia_rtx_nodes` custom node must be installed in ComfyUI. When enabled, the node is applied after temporal blending and before the final save.
 
-## Fast Video Save (NVENC Acceleration)
+## Saving the Video
 
-**GPU-accelerated video encoding** using NVIDIA NVENC when available, with automatic fallback to optimized CPU encoding.
+The concatenated video is saved by SwarmUI's normal video save, which honors `Video Format`.
 
-### Enable Fast Save
-
-Toggle in the "Video Concatenation" parameter group. Default: **enabled**.
-
-- **Enabled**: Uses NVIDIA NVENC (h264_nvenc/hevc_nvenc) for fast GPU encoding when available
-- **Fallback**: Uses optimized CPU encoding (libx264/libx265 with veryfast preset) when NVENC not available
-- **Recommended**: Enable when using RTX Upscale (4x pixel increase) to avoid slow CPU encoding bottleneck
-
-### Quality Presets
-
-The node uses "balanced" preset by default:
-- **fast**: NVENC p1 preset, CPU ultrafast preset - fastest encoding
-- **balanced**: NVENC p4 preset, CPU veryfast preset - good quality/speed tradeoff
-- **quality**: NVENC p7 preset, CPU medium preset - best quality
-
-### Supported Formats
-
-- **h264-mp4**: H.264 video with AAC audio
-- **h265-mp4**: H.265/HEVC video with AAC audio
-- **webm**: VP9 video with Opus audio
-
-### Requirements
-
-No special requirements. NVENC is automatically detected via `ffmpeg -encoders`. If NVENC is not available (no NVIDIA GPU, driver issues, wrong ffmpeg build), it automatically falls back to CPU encoding.
+`Enable Fast Save` is deprecated and has no effect. It stays registered and hidden only so older presets and metadata still load.
 
 ## Architecture
 
@@ -209,8 +185,8 @@ src/Extensions/VideoConcat/
 ## Technical Details
 
 ### Workflow Integration
-- Registers parameters in `OnPreInit`
-- Adds workflow step at priority 10.5 (after video generation, before final save)
+- Registers parameters in `OnInit`
+- Adds workflow step at priority 11.5 (after video generation, before final save)
 - Integrates with existing SwarmUI video model infrastructure
 
 ### Color Matching

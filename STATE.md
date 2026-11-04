@@ -87,29 +87,11 @@ src/Extensions/VideoConcat/
 | `Enable Audio Fade` | bool | true | Crossfade de audio en transiciones |
 | `Audio Crossfade Frames` | int | 8 | Frames de video (convertidos a samples automáticamente) |
 | `Extension Model` | T2IModel | "" | Modelo Image2Video para continuar secciones (requerido para Text2Video) |
-| `Enable Fast Save` | bool | true | Usar encoding GPU-accelerado (NVENC) para salida rápida |
+| `Enable Fast Save` | bool | true | Obsoleto y oculto, sin efecto: lo guarda el guardado de vídeo normal de SwarmUI |
 | `Enable RTX Upscale` | bool | false | Aplicar upscaling 2x RTX VSR (computacionalmente costoso) |
 | `Enable Auto Caption` | bool | false | Describe el último frame de cada sección y lo antepone al prompt de la siguiente |
 | `Auto Caption Model` | string | "None" | Modelo de visión: `ollama/<nombre>` o `llamacpp/<id>` (requerido si Auto Caption está activo) |
 | `Auto Caption Instruction` | string | "" | (Avanzado) Instrucción para el modelo; vacío = instrucción por defecto |
-| `Enable Fast Save` | bool | true | Usar encoding GPU-accelerado (NVENC) para salida rápida |
-
-## Flujo de Trabajo Actualizado
-
-1. **Prioridad 11:** Image To Video genera Video 1
-2. **Prioridad 11.5:** VideoConcat:
-   - Para cada sección adicional:
-     - Extrae últimos N frames del video anterior
-     - Genera nuevo video continuando desde esos frames
-     - Aplica color matching con frames de referencia
-   - Concatena todos con `VideoCrossFadeTransition`
-   - Aplica temporal blending en transiciones
-   - Concatena audio con `AudioCrossFade`
-   - **Aplica RTX Video Super Resolution** (2x upscale calidad ULTRA, opcional)
-   - **Guarda con VideoFastSave** (NVENC GPU acceleration, fallback a CPU optimized)
-     - Use NVENC h264_nvenc/hevc_nvenc when available
-     - Fallback to libx264/libx265 with veryfast preset when NVENC unavailable
-     - Audio preserved properly with aac encoding
 
 ## Flujo de Trabajo
 
@@ -122,6 +104,8 @@ src/Extensions/VideoConcat/
    - Concatena todos con `VideoCrossFadeTransition`
    - Aplica temporal blending en transiciones
    - Concatena audio con `AudioCrossFade`
+   - **Aplica RTX Video Super Resolution** (2x upscale calidad ULTRA, opcional)
+3. **Prioridad 100:** el guardado final de SwarmUI guarda el vídeo (respeta `Video Format`)
 
 ## Notas Técnicas
 
@@ -202,23 +186,10 @@ Como resultado, el audio de la sección anterior (161 frames) se usa para la nue
 - También establecer `inputForSection.Frames = frames` (duración objetivo) como respaldo
 - Usar `_generator.CurrentAudioVae` actualizado al decodificar audio de las secciones (no el capturado antes del loop)
 
-### VideoFastSave: Video gris + duración 0 (v2.2.0)
-
-Los ajustes se aplican automáticamente según el modelo detectado (`videoModel.ModelClass.CompatClass.ID`).
-
 ### Transition Frames
 - **Wan (2.1/2.2)**: Requiere frames en formato 4n+1 (5, 9, 13, 17...). Se auto-ajusta al valor más cercano.
 - **LTXV**: Sin cambios (ya funciona correctamente).
 - Ejemplo: Si el usuario entra 12 frames para Wan, se auto-ajusta a 13.
-
-### Color Matching (solo Wan)
-- **Strength**: Multiplicado x1.4 (ej: 0.5 → 0.7) para compensar el baseline gris diferente
-- **Reference Frames**: Aumentados x1.5 (ej: 13 → 19 frames) para mejor referencia de color
-- **LTXV**: Mantiene los valores originales del usuario
-
-**Motivo:** Wan genera desde un baseline gris (0.5) mientras LTXV usa `LTXVPreprocess` (CRF compression) que suaviza colores antes del encode.
-
-## Bug Fixes
 
 ### VideoFastSave: Video gris + duración 0 (v2.2.0)
 

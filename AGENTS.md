@@ -23,7 +23,7 @@ NVENC output formats need local patches to two core SwarmUI files, protected wit
 
 ## Build & test
 
-- C#: builds with SwarmUI (`dotnet build src/SwarmUI.csproj --configuration Release` from the SwarmUI root). The full `SwarmUI.sln` build fails on the unrelated `Desktop` project; ignore that.
+- C#: `SwarmUI.csproj` excludes extensions, so build-check with `dotnet build VideoConcatExtension.csproj --configuration Release`. The full `SwarmUI.sln` build fails on the unrelated `Desktop` project; ignore that.
 - C# tests: `Tests/VideoConcatTests.csproj`. Python tests: `comfy_node/tests/` (pytest, `comfy_node/pytest.ini`).
 - Live GPU behavior can only be validated by the developer in a running SwarmUI.
 
