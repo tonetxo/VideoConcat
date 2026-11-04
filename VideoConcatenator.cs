@@ -596,13 +596,7 @@ public class VideoConcatenator
 
         HashSet<string> nodesBefore = [.. _generator.Workflow.Properties().Select(p => p.Name)];
 
-        try
-        {
-            _generator.CreateImageToVideo(genInfo);
-        }
-        finally
-        {
-        }
+        _generator.CreateImageToVideo(genInfo);
 
         JArray h3BaseCond = useH3Guide ? ReplaceH3KeyframesWithGuide(genInfo, nodesBefore, partialBatch) : null;
 
@@ -1110,7 +1104,6 @@ public class VideoConcatenator
         return result;
     }
 
-    /// <summary>True if core's CreateImageToVideo feeds all BatchLen frames as the start (Wan), instead of only the first one.</summary>
     /// <summary>Returns true when core's Image To Video code conditions this model on an end frame.</summary>
     public static bool SupportsEndImage(T2IModel model)
     {
@@ -1131,6 +1124,7 @@ public class VideoConcatenator
         return frames < 5 ? 0 : frames - (frames - 5) % 17;
     }
 
+    /// <summary>True if core's CreateImageToVideo feeds all BatchLen frames as the start (Wan), instead of only the first one.</summary>
     public static bool UsesMultiFrameStart(T2IModel model)
     {
         string compatClass = model?.ModelClass?.CompatClass?.ID ?? "";

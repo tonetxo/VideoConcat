@@ -1,6 +1,5 @@
 """
 Video Concatenation nodes for SwarmUI extension.
-Version: 2.2.0 - Rewrote VideoFastSave: use imageio_ffmpeg, fix NVENC colors, proper fallback
 """
 
 import torch
@@ -8,9 +7,9 @@ import numpy as np
 import sys
 import os
 import io
+import random
 import struct
 import subprocess
-import tempfile
 import wave
 from PIL import Image
 
@@ -367,9 +366,8 @@ class VideoCrossFadeTransition:
 
             result[non_trans_frames_a + trans :] = video_b[trans:]
 
-        seam = frames_a if include_overlap else non_trans_frames_a + trans
         if seam_smooth_strength > 0:
-            result = self._smooth_seam(result, seam, seam_smooth_strength, seam_smooth_frames)
+            result = self._smooth_seam(result, frames_a, seam_smooth_strength, seam_smooth_frames)
 
         return (result,)
 
@@ -804,6 +802,8 @@ class VideoFastSave:
             type_num = 6
             audio_args = ["-c:a", "libopus", "-b:a", "128k"]
 
+        from folder_paths import get_temp_directory, get_save_image_path
+
         # Prepare audio if present
         if audio is not None and audio_args:
             waveform = (
@@ -830,11 +830,7 @@ class VideoFastSave:
                 )
                 audio_np = np.concatenate([audio_np, padding], axis=1)
 
-            import random as _random
-
-            rand = "%016x" % _random.getrandbits(64)
-            from folder_paths import get_temp_directory, get_save_image_path
-
+            rand = "%016x" % random.getrandbits(64)
             path = get_save_image_path("swarm_vfs_", get_temp_directory())[0]
             file_audio = os.path.join(path, f"swarm_vfs_{rand}_audio.wav")
             audio_int16 = (np.clip(audio_np.T, -1.0, 1.0) * 32767).astype(np.int16)
@@ -844,18 +840,12 @@ class VideoFastSave:
                 wav_file.setframerate(sample_rate)
                 wav_file.writeframes(audio_int16.tobytes())
             audio_input = ["-i", file_audio]
-        else:
-            audio_args_list = [] if not audio_args else audio_args
-            if audio is None:
-                audio_args = []
+        elif audio is None:
+            audio_args = []
 
         # Build output file path
-        import random as _random2
-
-        rand2 = "%016x" % _random2.getrandbits(64)
-        from folder_paths import get_temp_directory, get_save_image_path as _get_path
-
-        path = _get_path("swarm_vfs_", get_temp_directory())[0]
+        rand2 = "%016x" % random.getrandbits(64)
+        path = get_save_image_path("swarm_vfs_", get_temp_directory())[0]
         file_out = os.path.join(path, f"swarm_vfs_{rand2}.{ext}")
 
         # Write raw frames to temp file (avoids pipe bottleneck)
