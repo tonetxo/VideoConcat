@@ -15,7 +15,7 @@ import wave
 from PIL import Image
 
 
-__version__ = "2.4.0"
+__version__ = "2.4.1"
 
 
 def _get_ffmpeg_path():
@@ -1066,8 +1066,12 @@ _DEFAULT_CAPTION_INSTRUCTION = (
 
 def _http_post_json(url, payload, timeout):
     import json
+    import urllib.parse
     import urllib.request
 
+    # urlopen also accepts schemes like file://, which would read local files.
+    if urllib.parse.urlparse(url).scheme not in ("http", "https"):
+        raise ValueError(f"Unsupported URL scheme in '{url}', use http or https")
     req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"),
                                  headers={"Content-Type": "application/json"}, method="POST")
     with urllib.request.urlopen(req, timeout=timeout) as resp:

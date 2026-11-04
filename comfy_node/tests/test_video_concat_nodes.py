@@ -11,6 +11,7 @@ from video_concat_nodes import (
     VideoTemporalBlend,
     VideoColorMatch,
     AudioCrossFade,
+    _http_post_json,
 )
 
 
@@ -330,3 +331,11 @@ class TestSeamFixes:
         out = AudioCrossFade().crossfade(a, b, 882, crossfade_seconds=0.02, trim_b_seconds=0.02)[0]
         # Total shortening = trim + crossfade = 0.04 s
         assert out["waveform"].shape[-1] == 2 * sr - int(0.04 * sr)
+
+
+class TestHttpPostJson:
+    def test_rejects_file_scheme(self, tmp_path):
+        target = tmp_path / "secret.json"
+        target.write_text('{"leak": 1}')
+        with pytest.raises(ValueError):
+            _http_post_json(target.as_uri(), {}, 1)

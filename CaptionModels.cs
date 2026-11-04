@@ -30,7 +30,11 @@ public static class CaptionModels
             return null;
         }
         string backend = value[..slash];
-        string model = value[(slash + 1)..];
+        string model = value[(slash + 1)..].Trim();
+        if (model.Length == 0)
+        {
+            return null;
+        }
         return backend switch
         {
             "ollama" => new Selection("ollama", model, OllamaUrl),

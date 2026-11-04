@@ -171,6 +171,7 @@ public class VideoConcatExtension : Extension
             Description: "How to handle frames in transitions.\n" +
                          "include_overlap: Keep all frames, transition adds to total length.\n" +
                          "exclude_overlap: Remove overlap frames, same length as sections combined.\n" +
+                         "include_overlap needs a single-frame overlap: with Wan or 'H3 Guide Frames', exclude_overlap is used instead.\n" +
                          "Recommended: exclude_overlap for normal concatenation.",
             Default: "exclude_overlap",
             Group: VideoConcatGroup,
@@ -304,6 +305,7 @@ public class VideoConcatExtension : Extension
                          "Helps the model maintain visual coherence between clips\n" +
                          "by knowing what the previous section looked like.\n" +
                          "Format: '[Caption]. [Your section prompt]'\n" +
+                         "Only works with models that use LTXVConditioning (LTX-Video), other models give an error.\n" +
                          "Select the model in 'Auto Caption Model'.",
             Default: "false",
             Group: VideoConcatGroup,
@@ -421,9 +423,13 @@ public class VideoConcatExtension : Extension
                     .SetAutoCaption(enableAutoCaption, captionModel, captionInstruction)
                     .Concatenate();
             }
+            catch (SwarmUserErrorException)
+            {
+                throw;
+            }
             catch (Exception ex)
             {
-                Logs.Error($"VideoConcat extension error: {ex.Message}");
+                Logs.Error($"VideoConcat extension error: {ex}");
                 throw new SwarmUserErrorException($"Failed to concatenate videos: {ex.Message}");
             }
         }, 11.5);

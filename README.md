@@ -104,6 +104,8 @@ MiniMax H3 only. Anchors the last frames of the previous section at the start of
 Optional. Describes the last frame of each section with a vision LLM and prepends the description to the next section's prompt, so the model knows what the previous clip looked like.
 Resulting prompt: `[Caption]. [Your section prompt]`.
 
+Only works with models that use `LTXVConditioning` (LTX-Video). With other models, such as MiniMax H3 or Wan, enabling it gives an error.
+
 ### Parameters
 
 - **Enable Auto Caption**: Toggle (default: disabled)

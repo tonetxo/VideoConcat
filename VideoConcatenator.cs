@@ -194,6 +194,12 @@ public class VideoConcatenator
             }
         }
         Logs.Info($"[VideoConcat] Overlap frames per seam: {_overlapFrames} (multi-frame start={UsesMultiFrameStart(continuationModel)})");
+        if (_frameMode == "include_overlap" && _overlapFrames > 1)
+        {
+            // The overlap frames re-create the end of the previous section, so keeping them would play those frames twice (a visible jump back in time).
+            Logs.Warning($"[VideoConcat] Frame Mode 'include_overlap' would replay {_overlapFrames} frames at each join, using 'exclude_overlap'");
+            _frameMode = "exclude_overlap";
+        }
 
         WGNodeData currentMedia = _generator.CurrentMedia;
         Logs.Info($"[VideoConcat] CurrentMedia: DataType={currentMedia.DataType}, Frames={currentMedia.Frames}, Width={currentMedia.Width}, Height={currentMedia.Height}, Path={currentMedia.Path?[0] ?? "null"}");
@@ -368,7 +374,7 @@ public class VideoConcatenator
                 }
                 else
                 {
-                    Logs.Warning($"[VideoConcat] AutoCaption: clip={clipRef != null} ltxvcond={ltxvCondId != null}");
+                    throw new SwarmUserErrorException($"Video Concatenation 'Enable Auto Caption' only works with models that use LTXVConditioning (LTX-Video), and could not be applied to '{continuationModel.Name}'. Disable it for this model.");
                 }
 
                 Logs.Info($"[VideoConcat] Section {i} generated with auto-caption: Frames={newVideo.Frames}");
@@ -1066,7 +1072,8 @@ public class VideoConcatenator
         if (chunks.Count == 1)
             return chunks[0];
 
-        if (!_enableAudioCrossfade)
+        // include_overlap keeps every video frame, so the audio must keep every sample too: a crossfade would shorten it.
+        if (!_enableAudioCrossfade || _frameMode == "include_overlap")
         {
             JArray currentAudio = chunks[0];
             for (int i = 1; i < chunks.Count; i++)

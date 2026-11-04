@@ -79,7 +79,7 @@ src/Extensions/VideoConcat/
 | `H3 Guide Frames` | int | 0 | Solo MiniMax H3: frames de la sección anterior anclados al inicio de cada continuación (5, 22, 39...) |
 | `Transition Frames` | int | 12 | Frames para crossfade entre secciones |
 | `Transition Mode` | string | "crossfade" | crossfade, fade_to_black, fade_to_white, dissolve |
-| `Frame Mode` | string | "exclude_overlap" | include_overlap (video + largo), exclude_overlap (largo combinado) |
+| `Frame Mode` | string | "exclude_overlap" | include_overlap (video + largo, solo con solape de 1 frame; si no, usa exclude_overlap), exclude_overlap (largo combinado) |
 | `Enable Color Matching` | bool | true | Match de color entre secciones |
 | `Color Match Strength` | double | 0.5 | Intensidad del color matching (0-1) |
 | `Enable Temporal Blending` | bool | true | Blending temporal en transiciones |
@@ -168,6 +168,7 @@ src/Extensions/VideoConcat/
     (`keep_alive: 0` en Ollama, `/models/unload` en llama.cpp router).
   - Si el servidor falla, usa solo el prompt de la sección (la generación no se pierde).
 - Formato del prompt resultante: `[Caption]. [Prompt de la sección]`.
+- Solo funciona con modelos que usan `LTXVConditioning`. Con los demás (H3, Wan) da error en vez de ignorarse sin avisar.
 
 ## Commits
 
