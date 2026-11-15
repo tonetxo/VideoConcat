@@ -332,6 +332,19 @@ class TestSeamFixes:
         # Total shortening = trim + crossfade = 0.04 s
         assert out["waveform"].shape[-1] == 2 * sr - int(0.04 * sr)
 
+    def test_audio_hard_cut_drops_overlap(self):
+        sr = 24000
+        a = {"waveform": torch.ones(1, 2, sr), "sample_rate": sr}
+        # The first 0.25 s of b repeat the end of a, like the overlap frames of a continuation.
+        wave_b = torch.full((1, 2, sr), 0.5)
+        wave_b[:, :, :sr // 4] = 0.0
+        b = {"waveform": wave_b, "sample_rate": sr}
+        out = AudioCrossFade().crossfade(a, b, 1, crossfade_seconds=0.0, trim_b_seconds=0.25)[0]["waveform"]
+        # Same length as the joined video (give or take the single crossfade sample), and no overlap audio left.
+        assert out.shape[-1] == 2 * sr - sr // 4 - 1
+        torch.testing.assert_close(out[:, :sr], torch.ones(2, sr))
+        torch.testing.assert_close(out[:, sr:], torch.full((2, sr - sr // 4 - 1), 0.5))
+
 
 class TestHttpPostJson:
     def test_rejects_file_scheme(self, tmp_path):

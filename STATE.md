@@ -84,7 +84,7 @@ src/Extensions/VideoConcat/
 | `Color Match Strength` | double | 0.5 | Intensidad del color matching (0-1) |
 | `Enable Temporal Blending` | bool | true | Blending temporal en transiciones |
 | `Temporal Blend Strength` | double | 0.5 | Intensidad del blending (0-1) |
-| `Enable Audio Fade` | bool | true | Crossfade de audio en transiciones |
+| `Enable Audio Fade` | bool | true | Crossfade de audio en transiciones; desactivado, las secciones se unen con corte seco y sin perder la sincronía |
 | `Audio Crossfade Frames` | int | 8 | Frames de video (convertidos a samples automáticamente) |
 | `Extension Model` | T2IModel | "" | Modelo Image2Video para continuar secciones (requerido para Text2Video) |
 | `Enable Fast Save` | bool | true | Obsoleto y oculto, sin efecto: lo guarda el guardado de vídeo normal de SwarmUI |

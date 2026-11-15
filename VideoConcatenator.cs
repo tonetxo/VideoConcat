@@ -1067,7 +1067,7 @@ public class VideoConcatenator
             return chunks[0];
 
         // include_overlap keeps every video frame, so the audio must keep every sample too: a crossfade would shorten it.
-        if (!_enableAudioCrossfade || _frameMode == "include_overlap")
+        if (_frameMode == "include_overlap")
         {
             JArray currentAudio = chunks[0];
             for (int i = 1; i < chunks.Count; i++)
@@ -1087,14 +1087,15 @@ public class VideoConcatenator
         // Each section's audio also covers the overlap frames that the video join drops, so the audio must lose exactly
         // that duration too (trim + crossfade), or it drifts out of sync by a few frames per seam.
         double overlapSeconds = _overlapFrames / (double)fps;
-        double crossfadeSeconds = Math.Min(_audioCrossfadeFrames, _overlapFrames) / (double)fps;
+        // With the crossfade off the sections still lose the overlap, joined by a hard cut (a single-sample crossfade has no audible fade).
+        double crossfadeSeconds = _enableAudioCrossfade ? Math.Min(_audioCrossfadeFrames, _overlapFrames) / (double)fps : 0;
         for (int i = 1; i < chunks.Count; i++)
         {
             string crossfadeNode = _generator.CreateNode("AudioCrossFade", new JObject()
             {
                 ["audio_a"] = result,
                 ["audio_b"] = chunks[i],
-                ["crossfade_samples"] = 882,
+                ["crossfade_samples"] = _enableAudioCrossfade ? 882 : 1,
                 ["crossfade_seconds"] = crossfadeSeconds,
                 ["trim_b_seconds"] = overlapSeconds - crossfadeSeconds
             });
