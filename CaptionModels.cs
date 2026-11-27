@@ -1,4 +1,5 @@
 using System.Net.Http;
+using System.Threading;
 using Newtonsoft.Json.Linq;
 using SwarmUI.Utils;
 
@@ -15,23 +16,41 @@ public static class CaptionModels
 
     private static readonly TimeSpan CacheLifetime = TimeSpan.FromSeconds(30);
     private static readonly object CacheLock = new();
+    private static readonly SemaphoreSlim RefreshLock = new(1, 1);
     private static List<string> CachedValues = [];
     private static DateTimeOffset CacheTime = DateTimeOffset.MinValue;
 
+    internal static Func<string, CancellationToken, Task<JObject>> JsonFetcher = GetJson;
+
+    internal static void ResetCache()
+    {
+        lock (CacheLock)
+        {
+            CachedValues = [];
+            CacheTime = DateTimeOffset.MinValue;
+        }
+    }
+
     public static Selection Parse(string value)
     {
-        if (string.IsNullOrWhiteSpace(value) || value == "None")
+        if (string.IsNullOrWhiteSpace(value))
         {
             return null;
         }
-        int slash = value.IndexOf('/');
+        int labelSep = value.IndexOf("///", StringComparison.Ordinal);
+        string raw = (labelSep >= 0 ? value[..labelSep] : value).Trim();
+        if (string.IsNullOrWhiteSpace(raw) || raw == "None")
+        {
+            return null;
+        }
+        int slash = raw.IndexOf('/');
         if (slash <= 0)
         {
             return null;
         }
-        string backend = value[..slash];
-        string model = value[(slash + 1)..].Trim();
-        if (model.Length == 0)
+        string backend = raw[..slash].Trim();
+        string model = raw[(slash + 1)..].Trim();
+        if (backend.Length == 0 || model.Length == 0)
         {
             return null;
         }
@@ -49,22 +68,42 @@ public static class CaptionModels
         {
             if (DateTimeOffset.Now - CacheTime < CacheLifetime)
             {
-                return CachedValues;
+                return [.. CachedValues];
             }
         }
-        List<string> values = ["None"];
-        values.AddRange(Query(ListOllama));
-        values.AddRange(Query(ListLlamaCpp));
-        lock (CacheLock)
+        RefreshLock.Wait();
+        try
         {
-            CachedValues = values;
-            CacheTime = DateTimeOffset.Now;
+            lock (CacheLock)
+            {
+                if (DateTimeOffset.Now - CacheTime < CacheLifetime)
+                {
+                    return [.. CachedValues];
+                }
+            }
+            Task<List<string>> ollamaTask = Task.Run(() => Query("Ollama", ListOllama));
+            Task<List<string>> llamaCppTask = Task.Run(() => Query("llama.cpp", ListLlamaCpp));
+            List<string>[] results = Task.WhenAll(ollamaTask, llamaCppTask).GetAwaiter().GetResult();
+            List<string> values = ["None"];
+            foreach (List<string> part in results)
+            {
+                values.AddRange(part);
+            }
+            lock (CacheLock)
+            {
+                CachedValues = values;
+                CacheTime = DateTimeOffset.Now;
+                return [.. values];
+            }
         }
-        return values;
+        finally
+        {
+            RefreshLock.Release();
+        }
     }
 
     /// <summary>Runs a listing with a short timeout so an offline server never stalls the UI.</summary>
-    private static List<string> Query(Func<CancellationToken, Task<List<string>>> lister)
+    private static List<string> Query(string backendName, Func<CancellationToken, Task<List<string>>> lister)
     {
         try
         {
@@ -73,7 +112,7 @@ public static class CaptionModels
         }
         catch (Exception ex)
         {
-            Logs.Debug($"[VideoConcat] Caption model listing failed: {ex.Message}");
+            Logs.Debug($"[VideoConcat] {backendName} caption model listing failed: {ex.Message}");
             return [];
         }
     }
@@ -87,21 +126,23 @@ public static class CaptionModels
 
     private static async Task<List<string>> ListOllama(CancellationToken cancel)
     {
-        JObject json = await GetJson($"{OllamaUrl}/api/tags", cancel);
+        JObject json = await JsonFetcher($"{OllamaUrl}/api/tags", cancel);
         return [.. (json["models"] as JArray ?? [])
             .Where(m => m["capabilities"] is not JArray caps || caps.Any(c => $"{c}" == "vision"))
             .Select(m => $"{m["name"]}")
+            .Where(name => !string.IsNullOrWhiteSpace(name))
             .Order()
             .Select(name => $"ollama/{name}///Ollama: {name}")];
     }
 
     private static async Task<List<string>> ListLlamaCpp(CancellationToken cancel)
     {
-        JObject json = await GetJson($"{LlamaCppUrl}/v1/models", cancel);
+        JObject json = await JsonFetcher($"{LlamaCppUrl}/v1/models", cancel);
         // Router mode exposes each model's launch args: only those with an mmproj can see images.
         return [.. (json["data"] as JArray ?? [])
             .Where(m => m["status"]?["args"] is not JArray args || args.Any(a => $"{a}" == "--mmproj"))
             .Select(m => $"{m["id"]}")
+            .Where(id => !string.IsNullOrWhiteSpace(id))
             .Order()
             .Select(id => $"llamacpp/{id}///llama.cpp: {id}")];
     }

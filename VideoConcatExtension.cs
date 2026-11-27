@@ -10,26 +10,52 @@ namespace VideoConcat;
 
 public class VideoConcatExtension : Extension
 {
+    /// <summary>Maximum number of sections allowed in a single concatenation workflow.</summary>
+    public const int MaxSections = 32;
+
+    /// <summary>Maximum allowed per-section duration in frames.</summary>
+    public const int MaxSectionDurationFrames = 10000;
+
+    /// <summary>UI parameter group for video concatenation controls.</summary>
     public static T2IParamGroup VideoConcatGroup;
 
+    /// <summary>Prompts for continuation sections 2 and beyond, separated by '|||'.</summary>
     public static T2IRegisteredParam<string> VideoConcatSectionPrompts;
+    /// <summary>Comma-separated section durations in frames.</summary>
     public static T2IRegisteredParam<string> VideoConcatSectionDurations;
+    /// <summary>Optional target end image for the final concatenated section.</summary>
     public static T2IRegisteredParam<Image> VideoConcatFinalEndImage;
+    /// <summary>Number of trailing frames anchored via MiniMaxH3AddGuide for MiniMax H3 continuations.</summary>
     public static T2IRegisteredParam<int> VideoConcatH3GuideFrames;
+    /// <summary>Number of frames used for transitions between sections.</summary>
     public static T2IRegisteredParam<int> VideoConcatTransitionFrames;
+    /// <summary>Blend mode used at section transitions.</summary>
     public static T2IRegisteredParam<string> VideoConcatTransitionMode;
+    /// <summary>Overlap handling mode at transitions.</summary>
     public static T2IRegisteredParam<string> VideoConcatFrameMode;
+    /// <summary>Whether to match per-channel color statistics between sections.</summary>
     public static T2IRegisteredParam<bool> VideoConcatEnableColorMatch;
+    /// <summary>Blend strength for color matching.</summary>
     public static T2IRegisteredParam<double> VideoConcatColorStrength;
+    /// <summary>Whether to smooth frames around section seams.</summary>
     public static T2IRegisteredParam<bool> VideoConcatEnableTemporalBlend;
+    /// <summary>Strength of temporal seam smoothing.</summary>
     public static T2IRegisteredParam<double> VideoConcatTemporalStrength;
+    /// <summary>Whether to crossfade audio tracks between sections.</summary>
     public static T2IRegisteredParam<bool> VideoConcatEnableAudioFade;
+    /// <summary>Duration of audio crossfades in video frames.</summary>
     public static T2IRegisteredParam<int> VideoConcatAudioCrossfadeFrames;
+    /// <summary>Optional override Image2Video model for continuation sections.</summary>
     public static T2IRegisteredParam<T2IModel> VideoConcatExtensionModel;
+    /// <summary>Whether to apply 2x NVIDIA RTX Video Super Resolution to the concatenated output.</summary>
     public static T2IRegisteredParam<bool> VideoConcatEnableRTXUpscale;
+    /// <summary>Deprecated no-op parameter kept hidden for preset compatibility.</summary>
     public static T2IRegisteredParam<bool> VideoConcatEnableFastSave;
+    /// <summary>Whether to auto-caption the previous section's last frame via a vision LLM.</summary>
     public static T2IRegisteredParam<bool> VideoConcatEnableAutoCaption;
+    /// <summary>Vision model selector for Auto Caption.</summary>
     public static T2IRegisteredParam<string> VideoConcatAutoCaptionModel;
+    /// <summary>Custom instruction sent to the Auto Caption vision model.</summary>
     public static T2IRegisteredParam<string> VideoConcatAutoCaptionInstruction;
 
     public override void OnInit()
@@ -94,9 +120,10 @@ public class VideoConcatExtension : Extension
 
         VideoConcatSectionDurations = T2IParamTypes.Register<string>(new T2IParamType(
             Name: "Section Durations",
-            Description: "Duration in frames for each video section (including the first), separated by commas.\n" +
+            Description: "Duration in frames for each video section, separated by commas.\n" +
+                         "Video 1's frame count is controlled by 'Video Frames' / 'Text2Video Frames' (the first value here is kept as a placeholder for video 1 for compatibility, and subsequent values set sections 2, 3, ...).\n" +
                          "Example: '25,30,25' for 3 sections.\n" +
-                         "If empty, every section uses the frame count of the first generated video.\n" +
+                         "If empty, every continuation section uses the frame count of the first generated video.\n" +
                          "If fewer durations than sections, the remaining sections use the first video's frame count.",
             Default: "",
             Group: VideoConcatGroup,
@@ -340,7 +367,7 @@ public class VideoConcatExtension : Extension
         WorkflowGenerator.AddStep(g =>
         {
             string promptsRaw = g.UserInput.Get(VideoConcatSectionPrompts, "") ?? "";
-            string[] sectionPrompts = promptsRaw.Split(["|||"], StringSplitOptions.RemoveEmptyEntries);
+            string[] sectionPrompts = ParsePrompts(promptsRaw);
             Image finalEndImage = g.UserInput.Get(VideoConcatFinalEndImage, null);
 
             if (sectionPrompts.Length == 0)
@@ -369,6 +396,10 @@ public class VideoConcatExtension : Extension
 
             // One section per video: the first (already generated) plus one per section prompt.
             int totalSections = sectionPrompts.Length + 1;
+            if (totalSections > MaxSections)
+            {
+                throw new SwarmUserErrorException($"Video Concatenation supports at most {MaxSections} sections (got {totalSections}).");
+            }
 
             int transitionFrames = g.UserInput.Get(VideoConcatTransitionFrames, 12);
             string transitionMode = g.UserInput.Get(VideoConcatTransitionMode, "crossfade");
@@ -404,6 +435,7 @@ public class VideoConcatExtension : Extension
                 }
 
                 new VideoConcatenator(g)
+                    .SetContinuationModel(modelInfo)
                     .SetSections(sections, sectionPrompts)
                     .SetFinalEndImage(finalEndImage)
                     .SetH3GuideFrames(g.UserInput.Get(VideoConcatH3GuideFrames, 0))
@@ -429,13 +461,28 @@ public class VideoConcatExtension : Extension
         }, 11.5);
     }
 
-    private static int[] ParseDurations(string durationsRaw)
+    /// <summary>Splits and trims '|||'-separated section prompts, discarding empty or whitespace-only entries.</summary>
+    public static string[] ParsePrompts(string promptsRaw)
     {
+        if (string.IsNullOrWhiteSpace(promptsRaw))
+        {
+            return [];
+        }
+        return promptsRaw.Split(["|||"], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+    }
+
+    /// <summary>Parses a comma- or whitespace-separated list of positive integer durations.</summary>
+    public static int[] ParseDurations(string durationsRaw)
+    {
+        if (string.IsNullOrWhiteSpace(durationsRaw))
+        {
+            return [];
+        }
         string[] parts = durationsRaw.Split([',', ' ', '\t'], StringSplitOptions.RemoveEmptyEntries);
         List<int> durations = [];
         foreach (string part in parts)
         {
-            if (int.TryParse(part.Trim(), out int duration) && duration > 0)
+            if (int.TryParse(part.Trim(), out int duration) && duration > 0 && duration <= MaxSectionDurationFrames)
             {
                 durations.Add(duration);
             }

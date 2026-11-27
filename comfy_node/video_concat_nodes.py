@@ -2,19 +2,22 @@
 Video Concatenation nodes for SwarmUI extension.
 """
 
+import logging
 import torch
 import numpy as np
-import sys
 import os
 import io
 import random
 import struct
 import subprocess
+import time
 import wave
 from PIL import Image
 
 
-__version__ = "2.4.1"
+__version__ = "2.6.0"
+
+logger = logging.getLogger("VideoConcat")
 
 
 def _get_ffmpeg_path():
@@ -25,40 +28,58 @@ def _get_ffmpeg_path():
         ffmpeg_path = get_ffmpeg_exe()
         if os.path.isfile(ffmpeg_path):
             return ffmpeg_path
-    except Exception:
-        pass
+    except Exception as e:
+        logger.debug("imageio_ffmpeg unavailable, falling back to system ffmpeg: %s", e)
     return "ffmpeg"
 
 
 _nvenc_available = None
+_nvenc_ffmpeg_exe = None
 
 
 def _check_nvenc_available(ffmpeg_path=None):
-    """Check if NVENC encoding is available in the ffmpeg binary. Result is cached."""
-    global _nvenc_available
+    """Check if NVENC encoding is available in any detected ffmpeg binary. Result is cached."""
+    global _nvenc_available, _nvenc_ffmpeg_exe
     if _nvenc_available is not None:
         return _nvenc_available
+    candidates = []
     for path in [ffmpeg_path or _get_ffmpeg_path(), "ffmpeg"]:
-        if not path:
-            continue
+        if path and path not in candidates:
+            candidates.append(path)
+    for path in candidates:
         try:
             result = subprocess.run(
                 [path, "-encoders"], capture_output=True, text=True, timeout=10
             )
             if "h264_nvenc" in result.stdout:
                 _nvenc_available = True
+                _nvenc_ffmpeg_exe = path
                 return True
-        except Exception:
+        except Exception as e:
+            logger.debug("NVENC probe failed for '%s': %s", path, e)
             continue
     _nvenc_available = False
+    _nvenc_ffmpeg_exe = None
     return False
+
+
+def _resolve_ffmpeg_exe(format_name, ffmpeg_path=None):
+    """Return (ffmpeg_exe, use_nvenc) appropriate for the requested output format."""
+    base_ffmpeg = ffmpeg_path or _get_ffmpeg_path()
+    if format_name == "webm":
+        return base_ffmpeg, False
+    use_nvenc = _check_nvenc_available(base_ffmpeg)
+    if use_nvenc and _nvenc_ffmpeg_exe:
+        return _nvenc_ffmpeg_exe, True
+    return base_ffmpeg, use_nvenc
 
 
 class VideoColorMatch:
     """
-    Matches the color distribution of a video to a reference video.
-    Uses per-channel statistics matching. Applied only to the first
-    'blend_frames' frames with linear strength decay.
+    Matches the per-channel mean and standard deviation of a video to a reference video.
+    Supports 'decay' (fades linearly over 'blend_frames'), 'constant' (one correction measured
+    on 'source_frames' applied across the full video), and 'fade_out' (linearly fades to 0
+    by the last frame).
     """
 
     @classmethod
@@ -114,42 +135,56 @@ class VideoColorMatch:
     DESCRIPTION = "Match colors between video sections for visual coherence."
 
     def match_colors(self, video, reference, strength, blend_frames=0, mode="decay", source_frames=1):
-        if strength <= 0:
+        if strength <= 0 or video.shape[0] == 0 or reference.shape[0] == 0:
             return (video,)
 
+        if reference.device != video.device or reference.dtype != video.dtype:
+            reference = reference.to(device=video.device, dtype=video.dtype)
+
         ref_flat = reference.reshape(-1, reference.shape[-1])
-        ref_mean = ref_flat.mean(dim=0).reshape(1, 1, 1, -1)
-        ref_std = ref_flat.std(dim=0).clamp(min=0.01).reshape(1, 1, 1, -1)
+        ref_var, ref_mean = torch.var_mean(ref_flat, dim=0, correction=0)
+        ref_std = ref_var.sqrt().clamp_(min=0.01).reshape(1, 1, 1, -1)
+        ref_mean = ref_mean.reshape(1, 1, 1, -1)
 
         if mode in ("constant", "fade_out"):
             src = video[: max(1, min(source_frames, video.shape[0]))]
             src_flat = src.reshape(-1, src.shape[-1])
-            src_mean = src_flat.mean(dim=0).reshape(1, 1, 1, -1)
-            src_std = src_flat.std(dim=0).clamp(min=0.01).reshape(1, 1, 1, -1)
-            matched = (video - src_mean) / src_std * ref_std + ref_mean
-            weight = strength
+            src_var, src_mean = torch.var_mean(src_flat, dim=0, correction=0)
+            src_std = src_var.sqrt().clamp_(min=0.01).reshape(1, 1, 1, -1)
+            src_mean = src_mean.reshape(1, 1, 1, -1)
+
+            r = ref_std / src_std
+            shift = ref_mean - src_mean * r
             if mode == "fade_out":
-                weight = torch.linspace(strength, 0.0, video.shape[0], device=video.device, dtype=video.dtype).view(-1, 1, 1, 1)
-            result = video * (1 - weight) + matched * weight
-            return (torch.clamp(result, 0.0, 1.0),)
+                if video.shape[0] == 1:
+                    weight = video.new_zeros((1, 1, 1, 1))
+                else:
+                    weight = torch.linspace(
+                        strength, 0.0, video.shape[0], device=video.device, dtype=video.dtype
+                    ).view(-1, 1, 1, 1)
+            else:
+                weight = strength
+            eff_scale = 1.0 + weight * (r - 1.0)
+            eff_shift = weight * shift
+            return (torch.addcmul(eff_shift, video, eff_scale).clamp_(0.0, 1.0),)
 
-        vid_mean = video.mean(dim=(1, 2), keepdim=True)
-        vid_std = video.std(dim=(1, 2), keepdim=True).clamp(min=0.01)
+        vid_var, vid_mean = torch.var_mean(video, dim=(1, 2), keepdim=True, correction=0)
+        vid_std = vid_var.sqrt().clamp_(min=0.01)
 
-        normalized = (video - vid_mean) / vid_std
-        matched = normalized * ref_std + ref_mean
+        r = ref_std / vid_std
+        shift = ref_mean - vid_mean * r
 
         if blend_frames > 0 and blend_frames < video.shape[0]:
-            decay = torch.linspace(strength, 0.0, blend_frames, device=video.device, dtype=video.dtype)
-            weight = torch.zeros(video.shape[0], device=video.device, dtype=video.dtype)
-            weight[:blend_frames] = decay
-            weight = weight.view(-1, 1, 1, 1)
-            result = video * (1 - weight) + matched * weight
+            weight = torch.zeros((video.shape[0], 1, 1, 1), device=video.device, dtype=video.dtype)
+            weight[:blend_frames, 0, 0, 0] = torch.linspace(
+                strength, 0.0, blend_frames, device=video.device, dtype=video.dtype
+            )
         else:
-            result = video * (1 - strength) + matched * strength
+            weight = strength
 
-        result = torch.clamp(result, 0.0, 1.0)
-        return (result,)
+        eff_scale = 1.0 + weight * (r - 1.0)
+        eff_shift = weight * shift
+        return (torch.addcmul(eff_shift, video, eff_scale).clamp_(0.0, 1.0),)
 
 
 class VideoTemporalBlend:
@@ -208,14 +243,14 @@ class VideoTemporalBlend:
         if mode == "transition_only":
             n = min(blend_frames, frames)
             if n > 1:
-                indices = torch.arange(1, n, device=video.device, dtype=torch.float32)
+                indices = torch.arange(1, n, device=video.device, dtype=video.dtype)
                 factors = blend_strength * (1.0 - indices / blend_frames) * 0.5
                 weight = factors.view(-1, 1, 1, 1)
                 result[1:n] = result[1:n] * (1 - weight) + result[:n-1] * weight
 
             start = max(1, frames - blend_frames)
             if start < frames - 1:
-                indices = torch.arange(start, frames - 1, device=video.device, dtype=torch.float32)
+                indices = torch.arange(start, frames - 1, device=video.device, dtype=video.dtype)
                 factors = blend_strength * (indices - (frames - blend_frames)) / blend_frames * 0.5
                 weight = factors.view(-1, 1, 1, 1)
                 result[start:frames-1] = result[start:frames-1] * (1 - weight) + result[start+1:frames] * weight
@@ -292,79 +327,74 @@ class VideoCrossFadeTransition:
     ):
         frames_a = video_a.shape[0]
         frames_b = video_b.shape[0]
-        trans = min(transition_frames, frames_a, frames_b)
+        if frames_a == 0:
+            return (video_b,)
+        if frames_b == 0:
+            return (video_a,)
 
+        if video_a.shape[1:] != video_b.shape[1:]:
+            raise ValueError(
+                f"VideoCrossFadeTransition shape mismatch: video_a={tuple(video_a.shape[1:])}, video_b={tuple(video_b.shape[1:])}"
+            )
+
+        if video_b.device != video_a.device or video_b.dtype != video_a.dtype:
+            video_b = video_b.to(device=video_a.device, dtype=video_a.dtype)
+
+        trans = max(0, min(transition_frames, frames_a, frames_b))
         h, w, c = video_a.shape[1], video_a.shape[2], video_a.shape[3]
 
-        if include_overlap:
-            output_frames = frames_a + frames_b
-        else:
-            output_frames = frames_a + frames_b - trans
+        if trans == 0:
+            result = torch.cat([video_a, video_b], dim=0)
+            if seam_smooth_strength > 0:
+                result = self._smooth_seam(result, frames_a, seam_smooth_strength, seam_smooth_frames)
+            return (result,)
 
-        result = torch.zeros((output_frames, h, w, c), dtype=video_a.dtype)
+        output_frames = (frames_a + frames_b) if include_overlap else (frames_a + frames_b - trans)
+        result = torch.empty((output_frames, h, w, c), dtype=video_a.dtype, device=video_a.device)
 
         if include_overlap:
             result[:frames_a] = video_a
             result[frames_a:] = video_b
-
-            for i in range(trans):
-                t = i / trans
-                idx_a = frames_a - trans + i
-                idx_out = frames_a - trans + i
-
-                if blend_mode == "crossfade":
-                    result[idx_out] = video_a[idx_a] * (1 - t) + video_b[i] * t
-                elif blend_mode == "fade_to_black":
-                    if t < 0.5:
-                        result[idx_out] = video_a[idx_a] * (1 - t * 2)
-                    else:
-                        result[idx_out] = video_b[i] * ((t - 0.5) * 2)
-                elif blend_mode == "fade_to_white":
-                    white = torch.ones_like(video_a[idx_a])
-                    if t < 0.5:
-                        result[idx_out] = video_a[idx_a] * (1 - t * 2) + white * (t * 2)
-                    else:
-                        result[idx_out] = white * (
-                            1 - (t - 0.5) * 2
-                        ) + video_b[i] * ((t - 0.5) * 2)
-                elif blend_mode == "dissolve":
-                    mask = torch.rand((h, w, c)) < t
-                    result[idx_out] = torch.where(mask, video_b[i], video_a[idx_a])
+            trans_start = frames_a - trans
         else:
-            non_trans_frames_a = frames_a - trans
-            result[:non_trans_frames_a] = video_a[:non_trans_frames_a]
+            trans_start = frames_a - trans
+            if trans_start > 0:
+                result[:trans_start] = video_a[:trans_start]
+            if frames_b > trans:
+                result[trans_start + trans :] = video_b[trans:]
 
-            for i in range(trans):
-                t = i / trans
+        va = video_a[frames_a - trans : frames_a]
+        vb = video_b[:trans]
+        out_slice = result[trans_start : trans_start + trans]
+        t_flat = torch.arange(trans, device=video_a.device, dtype=video_a.dtype) / trans
 
-                if blend_mode == "crossfade":
-                    result[non_trans_frames_a + i] = (
-                        video_a[non_trans_frames_a + i] * (1 - t) + video_b[i] * t
-                    )
-                elif blend_mode == "fade_to_black":
-                    if t < 0.5:
-                        result[non_trans_frames_a + i] = video_a[
-                            non_trans_frames_a + i
-                        ] * (1 - t * 2)
-                    else:
-                        result[non_trans_frames_a + i] = video_b[i] * ((t - 0.5) * 2)
-                elif blend_mode == "fade_to_white":
-                    white = torch.ones_like(video_a[non_trans_frames_a + i])
-                    if t < 0.5:
-                        result[non_trans_frames_a + i] = video_a[
-                            non_trans_frames_a + i
-                        ] * (1 - t * 2) + white * (t * 2)
-                    else:
-                        result[non_trans_frames_a + i] = white * (
-                            1 - (t - 0.5) * 2
-                        ) + video_b[i] * ((t - 0.5) * 2)
-                elif blend_mode == "dissolve":
-                    mask = torch.rand((h, w, c)) < t
-                    result[non_trans_frames_a + i] = torch.where(
-                        mask, video_b[i], video_a[non_trans_frames_a + i]
-                    )
-
-            result[non_trans_frames_a + trans :] = video_b[trans:]
+        if blend_mode == "crossfade":
+            t = t_flat.view(trans, 1, 1, 1)
+            out_slice.copy_(va).lerp_(vb, t)
+        elif blend_mode == "fade_to_black":
+            first_half = t_flat < 0.5
+            second_half = ~first_half
+            if first_half.any():
+                w_a = (1.0 - t_flat[first_half] * 2.0).view(-1, 1, 1, 1)
+                out_slice[first_half] = va[first_half] * w_a
+            if second_half.any():
+                w_b = ((t_flat[second_half] - 0.5) * 2.0).view(-1, 1, 1, 1)
+                out_slice[second_half] = vb[second_half] * w_b
+        elif blend_mode == "fade_to_white":
+            first_half = t_flat < 0.5
+            second_half = ~first_half
+            if first_half.any():
+                alpha = (t_flat[first_half] * 2.0).view(-1, 1, 1, 1)
+                out_slice[first_half] = va[first_half] * (1.0 - alpha) + alpha
+            if second_half.any():
+                beta = ((t_flat[second_half] - 0.5) * 2.0).view(-1, 1, 1, 1)
+                out_slice[second_half] = (1.0 - beta) + vb[second_half] * beta
+        elif blend_mode == "dissolve":
+            t = t_flat.view(trans, 1, 1, 1)
+            mask = torch.rand((trans, h, w, c), device=video_a.device, dtype=video_a.dtype) < t
+            torch.where(mask, vb, va, out=out_slice)
+        else:
+            out_slice.copy_(va)
 
         if seam_smooth_strength > 0:
             result = self._smooth_seam(result, frames_a, seam_smooth_strength, seam_smooth_frames)
@@ -375,11 +405,17 @@ class VideoCrossFadeTransition:
     def _smooth_seam(video, seam, strength, radius):
         """Blend each frame near 'seam' with its neighbours, strongest at the seam and fading out over 'radius' frames."""
         frames = video.shape[0]
-        src = video.clone()
-        for j in range(max(1, seam - radius), min(frames - 1, seam + radius)):
-            dist = abs(j + 0.5 - seam)
-            w = strength * 0.5 * max(0.0, 1.0 - dist / (radius + 0.5))
-            video[j] = src[j] * (1 - w) + (src[j - 1] + src[j + 1]) * 0.5 * w
+        lo = max(1, seam - radius)
+        hi = min(frames - 1, seam + radius)
+        if lo >= hi:
+            return video
+        window = video[lo - 1 : hi + 1].clone()
+        count = hi - lo
+        idx = torch.arange(lo, hi, device=video.device, dtype=video.dtype)
+        dist = (idx + 0.5 - seam).abs()
+        w = (strength * 0.5 * (1.0 - dist / (radius + 0.5)).clamp_(min=0.0)).view(-1, 1, 1, 1)
+        nbr_avg = (window[0:count] + window[2 : count + 2]) * 0.5
+        video[lo:hi] = window[1 : count + 1] * (1.0 - w) + nbr_avg * w
         return video
 
 
@@ -510,6 +546,9 @@ class AudioCrossFade:
         sample_rate = (
             audio_a.get("sample_rate", 44100) if isinstance(audio_a, dict) else 44100
         )
+        sample_rate_b = (
+            audio_b.get("sample_rate", sample_rate) if isinstance(audio_b, dict) else sample_rate
+        )
         if crossfade_seconds > 0:
             crossfade_samples = max(1, int(round(crossfade_seconds * sample_rate)))
         if crossfade_samples <= 0:
@@ -522,18 +561,50 @@ class AudioCrossFade:
             audio_b.get("waveform", audio_b) if isinstance(audio_b, dict) else audio_b
         )
 
+        was_3d = waveform_a.dim() == 3 or waveform_b.dim() == 3
+
         if waveform_a.dim() == 3:
-            waveform_a = waveform_a.squeeze(0)
+            waveform_a = waveform_a[0]
         elif waveform_a.dim() == 1:
             waveform_a = waveform_a.unsqueeze(0)
 
         if waveform_b.dim() == 3:
-            waveform_b = waveform_b.squeeze(0)
+            waveform_b = waveform_b[0]
         elif waveform_b.dim() == 1:
             waveform_b = waveform_b.unsqueeze(0)
 
+        if waveform_b.device != waveform_a.device or waveform_b.dtype != waveform_a.dtype:
+            waveform_b = waveform_b.to(device=waveform_a.device, dtype=waveform_a.dtype)
+
+        if (
+            sample_rate_b != sample_rate
+            and sample_rate_b > 0
+            and sample_rate > 0
+            and waveform_b.shape[-1] > 0
+        ):
+            target_len = max(1, int(round(waveform_b.shape[-1] * sample_rate / sample_rate_b)))
+            logger.info(
+                "[AudioCrossFade] Resampling audio_b from %s Hz to %s Hz (%s -> %s samples)",
+                sample_rate_b,
+                sample_rate,
+                waveform_b.shape[-1],
+                target_len,
+            )
+            waveform_b = torch.nn.functional.interpolate(
+                waveform_b.unsqueeze(0),
+                size=target_len,
+                mode="linear",
+                align_corners=False,
+            ).squeeze(0)
+
+        if waveform_a.shape[-1] == 0:
+            return (audio_b,)
+        if waveform_b.shape[-1] == 0:
+            return (audio_a,)
+
         trim = int(round(trim_b_seconds * sample_rate))
-        if 0 < trim < waveform_b.shape[-1]:
+        if trim > 0 and waveform_b.shape[-1] > 1:
+            trim = min(trim, waveform_b.shape[-1] - 1)
             waveform_b = waveform_b[:, trim:]
 
         samples_a = waveform_a.shape[-1]
@@ -548,9 +619,11 @@ class AudioCrossFade:
         output_channels = max(num_channels_a, num_channels_b)
 
         if num_channels_a < output_channels:
-            waveform_a = waveform_a.repeat(output_channels // num_channels_a, 1)
+            repeats = (output_channels + num_channels_a - 1) // num_channels_a
+            waveform_a = waveform_a.repeat(repeats, 1)[:output_channels]
         if num_channels_b < output_channels:
-            waveform_b = waveform_b.repeat(output_channels // num_channels_b, 1)
+            repeats = (output_channels + num_channels_b - 1) // num_channels_b
+            waveform_b = waveform_b.repeat(repeats, 1)[:output_channels]
 
         non_overlap_a = samples_a - crossfade
         total_samples = samples_a + samples_b - crossfade
@@ -585,6 +658,9 @@ class AudioCrossFade:
 
         result[:, samples_a:] = waveform_b[:, crossfade:]
 
+        if was_3d:
+            result = result.unsqueeze(0)
+
         if isinstance(audio_a, dict):
             return ({"waveform": result, "sample_rate": sample_rate},)
         return (result,)
@@ -607,7 +683,7 @@ class VideoFastSave:
                     {"default": 24.0, "min": 0.01, "max": 120.0, "step": 0.01},
                 ),
                 "quality": (["fast", "balanced", "quality"], {"default": "balanced"}),
-                "format": (["h264-mp4", "h265-mp4", "h264_nvenc-mp4", "h265_nvenc-mp4", "webm"], {"default": "h264-mp4"}),
+                "format": (["h264-mp4", "h265-mp4", "h264_nvenc-mp4", "h265_nvenc-mp4", "av1_nvenc-mp4", "webm"], {"default": "h264-mp4"}),
             },
             "optional": {
                 "audio": ("AUDIO",),
@@ -620,23 +696,78 @@ class VideoFastSave:
     CATEGORY = "SwarmUI/video"
     DESCRIPTION = "Fast video save with GPU acceleration (NVENC) support."
 
+    @staticmethod
+    def _nvenc_video_args(codec, settings):
+        """Return common NVENC MP4 encoding arguments with BT.709 color metadata and faststart."""
+        return [
+            "-c:v", codec,
+            "-preset", settings["nvenc_preset"],
+            "-cq", settings["nvenc_cq"],
+            "-pix_fmt", "yuv420p",
+            "-color_range", "pc",
+            "-colorspace", "bt709",
+            "-color_primaries", "bt709",
+            "-color_trc", "bt709",
+            "-movflags", "+faststart",
+        ]
+
+    @staticmethod
+    def _build_encode_profile(format_name, settings, use_nvenc):
+        """Return (video_args, ext, type_num, audio_args) for the requested format."""
+        aac_audio = ["-c:a", "aac", "-b:a", "192k"]
+        if format_name == "h264-mp4":
+            if use_nvenc:
+                video_args = VideoFastSave._nvenc_video_args("h264_nvenc", settings)
+            else:
+                video_args = [
+                    "-c:v", "libx264",
+                    "-preset", settings["cpu_preset"],
+                    "-crf", settings["cpu_crf"],
+                    "-pix_fmt", "yuv420p",
+                    "-movflags", "+faststart",
+                ]
+            return video_args, "mp4", 5, aac_audio
+        if format_name == "h265-mp4":
+            if use_nvenc:
+                video_args = VideoFastSave._nvenc_video_args("hevc_nvenc", settings)
+            else:
+                video_args = [
+                    "-c:v", "libx265",
+                    "-preset", settings["cpu_preset"],
+                    "-crf", settings["cpu_crf"],
+                    "-pix_fmt", "yuv420p",
+                    "-movflags", "+faststart",
+                ]
+            return video_args, "mp4", 5, aac_audio
+        if format_name == "h264_nvenc-mp4":
+            return VideoFastSave._nvenc_video_args("h264_nvenc", settings), "mp4", 5, aac_audio
+        if format_name == "h265_nvenc-mp4":
+            return VideoFastSave._nvenc_video_args("hevc_nvenc", settings), "mp4", 5, aac_audio
+        if format_name == "av1_nvenc-mp4":
+            return VideoFastSave._nvenc_video_args("av1_nvenc", settings), "mp4", 5, aac_audio
+        if format_name == "webm":
+            return [
+                "-c:v", "libvpx-vp9",
+                "-crf", "20",
+                "-b:v", "0",
+                "-pix_fmt", "yuv420p",
+            ], "webm", 6, ["-c:a", "libopus", "-b:a", "128k"]
+        raise ValueError(f"Unsupported VideoFastSave format: {format_name}")
+
     def save_video(self, images, fps, quality, format, audio=None):
         from server import PromptServer, BinaryEventTypes
-        import time as _time
+        import threading
 
-        if images.shape[0] == 0:
+        if images.shape[0] <= 1:
             return (images,)
 
-        if images.shape[0] == 1:
-            return (images,)
+        if images.shape[-1] > 3:
+            images = images[..., :3]
 
-        _t0 = _time.time()
+        _t0 = time.monotonic()
 
-        FFMPEG_PATH = _get_ffmpeg_path()
-        use_nvenc = _check_nvenc_available(FFMPEG_PATH)
-        ffmpeg_exe = "ffmpeg" if use_nvenc else FFMPEG_PATH
-
-        print(f"[VideoFastSave] FFMPEG_PATH={FFMPEG_PATH}, use_nvenc={use_nvenc}, ffmpeg_exe={ffmpeg_exe}, format={format}", file=sys.stderr)
+        ffmpeg_exe, use_nvenc = _resolve_ffmpeg_exe(format)
+        logger.debug("[VideoFastSave] ffmpeg_exe=%s, use_nvenc=%s, format=%s", ffmpeg_exe, use_nvenc, format)
 
         quality_settings = {
             "fast": {
@@ -660,14 +791,10 @@ class VideoFastSave:
         }
         settings = quality_settings.get(quality, quality_settings["balanced"])
 
-        images_gpu = (255.0 * images).clamp_(0, 255).to(torch.uint8)
-        raw_images = images_gpu.cpu().numpy()
-        del images_gpu
-        h, w = raw_images.shape[1], raw_images.shape[2]
-        print(f"[VideoFastSave] CPU+numpy conversion: {_time.time()-_t0:.2f}s, shape={raw_images.shape}, size={raw_images.nbytes/1048576:.1f}MB", file=sys.stderr)
+        num_frames, h, w = images.shape[0], images.shape[1], images.shape[2]
 
-        # Build base ffmpeg args (same pattern as SwarmSaveAnimationWS)
-        args = [
+        # Build base ffmpeg args (streams chunks directly over stdin pipe, avoiding multi-GB raw temp files)
+        base_args = [
             ffmpeg_exe,
             "-v",
             "error",
@@ -684,123 +811,9 @@ class VideoFastSave:
             "-n",
         ]
 
+        video_args, ext, type_num, audio_args = self._build_encode_profile(format, settings, use_nvenc)
         audio_input = []
         file_audio = None
-        audio_args = []
-        video_args = []
-        ext = "mp4"
-        type_num = 5
-
-        if format == "h264-mp4":
-            if use_nvenc:
-                video_args = [
-                    "-c:v",
-                    "h264_nvenc",
-                    "-preset",
-                    settings["nvenc_preset"],
-                    "-cq",
-                    settings["nvenc_cq"],
-                    "-pix_fmt",
-                    "yuv420p",
-                    "-color_range",
-                    "pc",
-                    "-colorspace",
-                    "bt709",
-                    "-color_primaries",
-                    "bt709",
-                    "-color_trc",
-                    "bt709",
-                ]
-            else:
-                video_args = [
-                    "-c:v",
-                    "libx264",
-                    "-preset",
-                    settings["cpu_preset"],
-                    "-crf",
-                    settings["cpu_crf"],
-                    "-pix_fmt",
-                    "yuv420p",
-                ]
-            ext = "mp4"
-            type_num = 5
-            audio_args = ["-c:a", "aac", "-b:a", "192k"]
-        elif format == "h265-mp4":
-            if use_nvenc:
-                video_args = [
-                    "-c:v",
-                    "hevc_nvenc",
-                    "-preset",
-                    settings["nvenc_preset"],
-                    "-cq",
-                    settings["nvenc_cq"],
-                    "-pix_fmt",
-                    "yuv420p",
-                    "-color_range",
-                    "pc",
-                    "-colorspace",
-                    "bt709",
-                    "-color_primaries",
-                    "bt709",
-                    "-color_trc",
-                    "bt709",
-                ]
-            else:
-                video_args = [
-                    "-c:v",
-                    "libx265",
-                    "-preset",
-                    settings["cpu_preset"],
-                    "-crf",
-                    settings["cpu_crf"],
-                    "-pix_fmt",
-                    "yuv420p",
-                ]
-            ext = "mp4"
-            type_num = 5
-            audio_args = ["-c:a", "aac", "-b:a", "192k"]
-        elif format == "h264_nvenc-mp4":
-            video_args = [
-                "-c:v", "h264_nvenc",
-                "-preset", settings["nvenc_preset"],
-                "-cq", settings["nvenc_cq"],
-                "-pix_fmt", "yuv420p",
-                "-color_range", "pc",
-                "-colorspace", "bt709",
-                "-color_primaries", "bt709",
-                "-color_trc", "bt709",
-            ]
-            ext = "mp4"
-            type_num = 5
-            audio_args = ["-c:a", "aac", "-b:a", "192k"]
-        elif format == "h265_nvenc-mp4":
-            video_args = [
-                "-c:v", "hevc_nvenc",
-                "-preset", settings["nvenc_preset"],
-                "-cq", settings["nvenc_cq"],
-                "-pix_fmt", "yuv420p",
-                "-color_range", "pc",
-                "-colorspace", "bt709",
-                "-color_primaries", "bt709",
-                "-color_trc", "bt709",
-            ]
-            ext = "mp4"
-            type_num = 5
-            audio_args = ["-c:a", "aac", "-b:a", "192k"]
-        elif format == "webm":
-            video_args = [
-                "-c:v",
-                "libvpx-vp9",
-                "-crf",
-                "20",
-                "-b:v",
-                "0",
-                "-pix_fmt",
-                "yuv420p",
-            ]
-            ext = "webm"
-            type_num = 6
-            audio_args = ["-c:a", "libopus", "-b:a", "128k"]
 
         from folder_paths import get_temp_directory, get_save_image_path
 
@@ -814,11 +827,13 @@ class VideoFastSave:
             )
 
             if waveform.dim() == 3:
-                waveform = waveform.squeeze(0)
+                waveform = waveform[0]
+            elif waveform.dim() == 1:
+                waveform = waveform.unsqueeze(0)
 
             channels = waveform.shape[0]
             num_audio_samples = waveform.shape[-1]
-            video_duration = len(raw_images) / fps
+            video_duration = num_frames / fps
             target_samples = int(video_duration * sample_rate)
 
             audio_np = waveform.cpu().numpy()
@@ -848,101 +863,93 @@ class VideoFastSave:
         path = get_save_image_path("swarm_vfs_", get_temp_directory())[0]
         file_out = os.path.join(path, f"swarm_vfs_{rand2}.{ext}")
 
-        # Write raw frames to temp file (avoids pipe bottleneck)
-        raw_file = os.path.join(path, f"swarm_vfs_{rand2}_raw.rgb")
-        _t1 = _time.time()
-        with open(raw_file, "wb") as f:
-            f.write(raw_images.tobytes())
-        print(f"[VideoFastSave] Raw file write: {_time.time()-_t1:.2f}s, file={raw_file}", file=sys.stderr)
+        def _stream_encode(cmd_args):
+            proc = subprocess.Popen(
+                cmd_args,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+            )
+            stderr_chunks = []
 
-        # Use temp file instead of stdin pipe
-        idx = args.index("-i")
-        args[idx + 1] = raw_file
+            def _drain_stderr():
+                try:
+                    if proc.stderr is not None:
+                        stderr_chunks.append(proc.stderr.read())
+                except Exception:
+                    pass
 
-        # Full ffmpeg command
-        cmd = args + audio_input + video_args + audio_args + [file_out]
-        print(f"[VideoFastSave] FFmpeg cmd: {' '.join(cmd)}", file=sys.stderr)
+            stderr_thread = threading.Thread(target=_drain_stderr, daemon=True)
+            stderr_thread.start()
+            try:
+                for start in range(0, num_frames, 16):
+                    chunk_u8 = np.ascontiguousarray(
+                        (images[start : start + 16] * 255.0)
+                        .clamp_(0, 255)
+                        .to(torch.uint8)
+                        .cpu()
+                        .numpy()
+                    )
+                    proc.stdin.write(memoryview(chunk_u8).cast("B"))
+            except (BrokenPipeError, OSError):
+                pass
+            finally:
+                try:
+                    if proc.stdin is not None:
+                        proc.stdin.close()
+                except Exception:
+                    pass
+            try:
+                proc.wait(timeout=600)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+                stderr_thread.join(timeout=5)
+                stderr_text = b"".join(stderr_chunks).decode("utf-8", errors="replace")
+                return -1, f"ffmpeg timed out after 600s: {stderr_text}"
+            stderr_thread.join(timeout=5)
+            stderr_text = b"".join(stderr_chunks).decode("utf-8", errors="replace")
+            return proc.returncode, stderr_text
+
+        cmd = base_args + audio_input + video_args + audio_args + [file_out]
+        logger.debug("[VideoFastSave] FFmpeg cmd: %s", " ".join(cmd))
 
         try:
-            _t2 = _time.time()
-            result = subprocess.run(
-                cmd,
-                capture_output=True,
-                timeout=600,
+            _t2 = time.monotonic()
+            returncode, stderr_text = _stream_encode(cmd)
+            logger.info(
+                "[VideoFastSave] FFmpeg encoding: %.2fs (total %.2fs), returncode=%s",
+                time.monotonic() - _t2,
+                time.monotonic() - _t0,
+                returncode,
             )
-            print(f"[VideoFastSave] FFmpeg encoding: {_time.time()-_t2:.2f}s, returncode={result.returncode}", file=sys.stderr)
 
-            if result.returncode != 0:
-                print(
-                    f"[VideoFastSave] ffmpeg failed: {result.stderr.decode('utf-8')}",
-                    file=sys.stderr,
-                )
+            if returncode != 0:
+                logger.warning("[VideoFastSave] ffmpeg failed: %s", stderr_text)
                 # Fallback: try CPU encoding if NVENC failed
                 if use_nvenc and format != "webm":
-                    print(
-                        "[VideoFastSave] NVENC failed, falling back to CPU encoding",
-                        file=sys.stderr,
-                    )
-                    fallback_crf = settings.get("cpu_crf", "20")
-                    fallback_preset = settings.get("cpu_preset", "veryfast")
-                    if format in ("h264-mp4", "h264_nvenc-mp4"):
-                        fallback_video_args = [
-                            "-c:v",
-                            "libx264",
-                            "-preset",
-                            fallback_preset,
-                            "-crf",
-                            fallback_crf,
-                            "-pix_fmt",
-                            "yuv420p",
-                        ]
-                    else:
-                        fallback_video_args = [
-                            "-c:v",
-                            "libx265",
-                            "-preset",
-                            fallback_preset,
-                            "-crf",
-                            fallback_crf,
-                            "-pix_fmt",
-                            "yuv420p",
-                        ]
+                    logger.warning("[VideoFastSave] NVENC failed, falling back to CPU encoding")
+                    if os.path.exists(file_out):
+                        try:
+                            os.remove(file_out)
+                        except Exception as e:
+                            logger.debug("[VideoFastSave] Failed to remove partial output '%s': %s", file_out, e)
+                    cpu_format = "h264-mp4" if format in ("h264-mp4", "h264_nvenc-mp4") else "h265-mp4"
+                    fallback_video_args, _, _, _ = self._build_encode_profile(cpu_format, settings, False)
                     fallback_cmd = (
-                        [
-                            ffmpeg_exe,
-                            "-v",
-                            "error",
-                            "-f",
-                            "rawvideo",
-                            "-pix_fmt",
-                            "rgb24",
-                            "-s",
-                            f"{w}x{h}",
-                            "-r",
-                            str(fps),
-                            "-i",
-                            raw_file,
-                            "-n",
-                        ]
+                        base_args
                         + audio_input
                         + fallback_video_args
-                        + (audio_args if audio else [])
+                        + (audio_args if audio is not None else [])
                         + [file_out]
                     )
 
-                    result = subprocess.run(
-                        fallback_cmd,
-                        capture_output=True,
-                        timeout=600,
-                    )
-                    if result.returncode != 0:
-                        print(
-                            f"[VideoFastSave] Fallback also failed: {result.stderr.decode('utf-8')}",
-                            file=sys.stderr,
-                        )
-                        return (images,)
+                    returncode, stderr_text = _stream_encode(fallback_cmd)
+                    if returncode != 0:
+                        logger.error("[VideoFastSave] Fallback also failed: %s", stderr_text)
+                        raise RuntimeError(f"VideoFastSave ffmpeg failed: {stderr_text}")
                 else:
-                    return (images,)
+                    raise RuntimeError(f"VideoFastSave ffmpeg failed: {stderr_text}")
 
             # Read output file and send to SwarmUI server
             with open(file_out, "rb") as f:
@@ -966,19 +973,14 @@ class VideoFastSave:
             try:
                 if os.path.exists(file_out):
                     os.remove(file_out)
-            except Exception:
-                pass
-            try:
-                if os.path.exists(raw_file):
-                    os.remove(raw_file)
-            except Exception:
-                pass
+            except Exception as e:
+                logger.debug("[VideoFastSave] Failed to remove temp video '%s': %s", file_out, e)
             if file_audio:
                 try:
                     if os.path.exists(file_audio):
                         os.remove(file_audio)
-                except Exception:
-                    pass
+                except Exception as e:
+                    logger.debug("[VideoFastSave] Failed to remove temp audio '%s': %s", file_audio, e)
 
         return (images,)
 
@@ -1008,7 +1010,14 @@ class VideoCacheCleanup:
                     "BOOLEAN",
                     {
                         "default": True,
-                        "tooltip": "Free system RAM via garbage collection.",
+                        "tooltip": "Free system RAM via garbage collection and soft CUDA cache release.",
+                    },
+                ),
+                "only_if_dynamic": (
+                    "BOOLEAN",
+                    {
+                        "default": False,
+                        "tooltip": "When True, only unload models if ComfyUI currently has dynamic (comfy-aimdo) models loaded.",
                     },
                 ),
             },
@@ -1017,20 +1026,29 @@ class VideoCacheCleanup:
     RETURN_TYPES = ("IMAGE",)
     FUNCTION = "cleanup"
     CATEGORY = "SwarmUI/video"
-    OUTPUT_NODE = True
     DESCRIPTION = (
         "Clean up model caches after video processing. Unloads models and frees memory."
     )
 
-    def cleanup(self, images, unload_models=True, free_memory=True):
+    def cleanup(self, images, unload_models=True, free_memory=True, only_if_dynamic=False):
         if unload_models:
             try:
                 import comfy.model_management as mm
 
-                mm.unload_all_models()
-                mm.cleanup_models()
-            except Exception:
-                pass
+                should_unload = True
+                if only_if_dynamic:
+                    loaded = getattr(mm, "current_loaded_models", None) or []
+                    should_unload = any(
+                        getattr(lm, "model", None) is not None
+                        and callable(getattr(lm.model, "is_dynamic", None))
+                        and lm.model.is_dynamic()
+                        for lm in loaded
+                    )
+                if should_unload:
+                    mm.unload_all_models()
+                    mm.cleanup_models()
+            except Exception as e:
+                logger.warning("[VideoCacheCleanup] unload_models failed: %s", e)
 
         if free_memory:
             try:
@@ -1038,11 +1056,15 @@ class VideoCacheCleanup:
                 import torch
 
                 gc.collect()
-                if torch.cuda.is_available():
-                    torch.cuda.empty_cache()
-                    torch.cuda.synchronize()
-            except Exception:
-                pass
+                try:
+                    import comfy.model_management as mm
+
+                    mm.soft_empty_cache()
+                except Exception:
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+            except Exception as e:
+                logger.warning("[VideoCacheCleanup] free_memory failed: %s", e)
 
         return (images,)
 
@@ -1054,18 +1076,33 @@ _DEFAULT_CAPTION_INSTRUCTION = (
 )
 
 
+_MAX_HTTP_RESPONSE_BYTES = 1_048_576
+
+
 def _http_post_json(url, payload, timeout):
+    import ipaddress
     import json
     import urllib.parse
     import urllib.request
 
     # urlopen also accepts schemes like file://, which would read local files.
-    if urllib.parse.urlparse(url).scheme not in ("http", "https"):
-        raise ValueError(f"Unsupported URL scheme in '{url}', use http or https")
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError(f"Unsupported URL in '{url}', use http or https with a valid host")
+    try:
+        ip = ipaddress.ip_address(parsed.hostname)
+    except ValueError:
+        ip = None
+    if ip is not None and ip.is_link_local:
+        raise ValueError(f"Link-local URL '{url}' is not permitted")
+
     req = urllib.request.Request(url, data=json.dumps(payload).encode("utf-8"),
                                  headers={"Content-Type": "application/json"}, method="POST")
     with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8") or "{}")
+        raw = resp.read(_MAX_HTTP_RESPONSE_BYTES + 1)
+        if len(raw) > _MAX_HTTP_RESPONSE_BYTES:
+            raise ValueError("HTTP response exceeded 1 MiB limit")
+        return json.loads(raw.decode("utf-8") or "{}")
 
 
 def _image_to_png_b64(image, max_side=768):
@@ -1121,8 +1158,8 @@ def _caption_llamacpp(base_url, model, instruction, image_b64, max_tokens, timeo
     # Router mode: free the model's VRAM for the video model (best-effort, single servers lack this route).
     try:
         _http_post_json(f"{base_url}/models/unload", {"model": model}, 10)
-    except Exception:
-        pass
+    except Exception as e:
+        logger.warning("[VideoAutoCaption] llama.cpp model unload failed: %s", e)
     return content
 
 
@@ -1131,6 +1168,13 @@ def _clean_caption(text):
 
     text = re.sub(r"<think>.*?</think>", "", text or "", flags=re.DOTALL)
     return " ".join(text.split()).strip().rstrip(".")
+
+
+_caption_last_failed = {}
+
+
+def _caption_cache_key(backend, server_url, model):
+    return (backend, (server_url or "").strip().rstrip("/"), (model or "").strip())
 
 
 class VideoAutoCaption:
@@ -1163,32 +1207,49 @@ class VideoAutoCaption:
     CATEGORY = "SwarmUI/video"
     DESCRIPTION = "Caption an image with an Ollama / llama.cpp vision model, concatenate with prompt, encode with CLIP, return conditioning."
 
+    @classmethod
+    def IS_CHANGED(cls, image, prompt, clip, backend, server_url, model,
+                   instruction=_DEFAULT_CAPTION_INSTRUCTION, max_tokens=256):
+        key = _caption_cache_key(backend, server_url, model)
+        if _caption_last_failed.get(key):
+            return float("nan")
+        return ""
+
     def encode(self, image, prompt, clip, backend, server_url, model,
                instruction=_DEFAULT_CAPTION_INSTRUCTION, max_tokens=256):
         import comfy.model_management as mm
         import gc
 
+        model_name = (model or "").strip()
+        base_url = (server_url or "").strip().rstrip("/")
+        clean_instruction = (instruction or "").strip() or _DEFAULT_CAPTION_INSTRUCTION
+        prompt = (prompt or "").strip()
+        key = _caption_cache_key(backend, server_url, model)
+
         caption = ""
-        if model.strip():
+        if model_name:
             # The LLM server shares the GPU: offload ComfyUI models first so it can load.
             mm.unload_all_models()
             mm.soft_empty_cache()
             gc.collect()
 
-            base_url = server_url.strip().rstrip("/")
             caption_fn = _caption_llamacpp if backend == "llamacpp" else _caption_ollama
+            t0 = time.monotonic()
             try:
-                print(f"[VideoAutoCaption] Captioning with {backend} model '{model}' at {base_url}", file=sys.stderr)
-                caption = _clean_caption(caption_fn(base_url, model.strip(), instruction.strip() or _DEFAULT_CAPTION_INSTRUCTION,
-                                                    _image_to_png_b64(image), max_tokens, timeout=600))
+                logger.info("[VideoAutoCaption] Captioning with %s model '%s' at %s", backend, model_name, base_url)
+                caption = _clean_caption(caption_fn(base_url, model_name, clean_instruction,
+                                                    _image_to_png_b64(image), max_tokens, timeout=180))
+                _caption_last_failed[key] = False
+                logger.info("[VideoAutoCaption] Captioned with %s '%s' in %.2fs", backend, model_name, time.monotonic() - t0)
             except Exception as e:
-                print(f"[VideoAutoCaption] Caption failed ({e}), using the section prompt only", file=sys.stderr)
+                _caption_last_failed[key] = True
+                logger.warning("[VideoAutoCaption] Caption failed (%s), using the section prompt only", e)
         else:
-            print("[VideoAutoCaption] No caption model selected, using the section prompt only", file=sys.stderr)
+            _caption_last_failed[key] = False
+            logger.debug("[VideoAutoCaption] No caption model selected, using the section prompt only")
 
-        prompt = prompt.strip()
         combined = f"{caption}. {prompt}" if caption and prompt else (caption or prompt)
-        print(f"[VideoAutoCaption] {combined}", file=sys.stderr)
+        logger.debug("[VideoAutoCaption] Combined prompt: %s", combined)
 
         import nodes
         pos = nodes.CLIPTextEncode().encode(clip, combined)[0]

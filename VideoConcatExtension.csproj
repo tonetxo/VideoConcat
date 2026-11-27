@@ -17,6 +17,10 @@
   </ItemGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="VideoConcatTests" />
+  </ItemGroup>
+
+  <ItemGroup>
     <Compile Remove="bin/**/*.cs" />
     <Compile Remove="obj/**/*.cs" />
     <Compile Remove="Tests/**/*.cs" />

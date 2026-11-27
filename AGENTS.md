@@ -5,8 +5,10 @@ This extension lives at `src/Extensions/VideoConcat/` inside the SwarmUI repo. I
 ## Architecture (read this first)
 
 - `VideoConcatExtension.cs` — registers the "Video Concatenation" parameter group in `OnInit`, the `comfy_node` folder as Comfy nodes, and one `WorkflowGenerator.AddStep` that builds the extra sections.
-- `VideoConcatenator.cs` — core graph building: continuation loop per section (last frame(s) → I2V), color match, temporal blend, crossfade transitions, audio crossfade, optional RTX upscale, final save.
-- `CaptionModels.cs` — lists vision models for the "Auto Caption Model" dropdown from local Ollama (`127.0.0.1:11434/api/tags`, filtered by `capabilities` containing `vision`) and llama.cpp server (`127.0.0.1:8080/v1/models`, router mode: only models launched with `--mmproj`). Values are `ollama/<name>` / `llamacpp/<id>`; `CaptionModels.Parse` splits on the first `/`. Cached 30 s, 2 s timeout per server.
+- `VideoConcatenator.cs` — core graph orchestration: continuation loop per section (last frame(s) → I2V), Auto Caption wiring, H3 guide rewiring, color match, crossfade + seam smoothing, audio crossfade, optional RTX upscale, final cleanup.
+- `VideoModelCapabilities.cs` — model compatibility checks, frame alignment (`SnapH3GuideFrames`, `GetValidTransitionFrames`), and `ResolveContinuationModel`.
+- `ContinuationRefiner.cs` — Refiner latent-model upscale mirroring (`Resolve` / `Apply`) for continuation sections.
+- `CaptionModels.cs` — lists vision models for the "Auto Caption Model" dropdown from local Ollama (`127.0.0.1:11434/api/tags`, filtered by `capabilities` containing `vision`) and llama.cpp server (`127.0.0.1:8080/v1/models`, router mode: only models launched with `--mmproj`). Values are `ollama/<name>` / `llamacpp/<id>`; `CaptionModels.Parse` splits on the first `/`. Cached 30 s, single-flight refresh, 2 s timeout per server.
 - `comfy_node/video_concat_nodes.py` — all custom Comfy nodes (`VideoColorMatch`, `VideoTemporalBlend`, `VideoCrossFadeTransition`, `VideoFastSave`, `VideoCacheCleanup`, `VideoAutoCaption`, ...). Bump `__version__` on node changes.
 
 ## Auto Caption

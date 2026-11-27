@@ -8,21 +8,24 @@ This document tracks the local modifications made to enable NVIDIA NVENC hardwar
 - **Added explicit NVENC format options** to `VideoFastSave` node dropdown:
   - `h264_nvenc-mp4`
   - `h265_nvenc-mp4`
-- **Fixed `_check_nvenc_available()`** to also probe the system `ffmpeg` (not just the `imageio_ffmpeg` bundled binary, which lacks NVENC support)
-- **Replaced stdin pipe with temp-file input** — avoids the ~300-second pipe bottleneck
-- **System `ffmpeg` is used** when an `_nvenc` format is selected, `imageio_ffmpeg` otherwise
+  - `av1_nvenc-mp4` (9th-gen NVENC on RTX 5070 Ti / Blackwell)
+- **Cached `_resolve_ffmpeg_exe()` / `_check_nvenc_available()`** to probe both bundled `imageio_ffmpeg` and system `ffmpeg`, while keeping `webm` on the bundled binary
+- **16-frame stdin pipe streaming (`Popen`)** with PyTorch `uint8` conversion and `-movflags +faststart` + full BT.709 color tags (eliminates multi-GB `*_raw.rgb` temp files)
 
 ### 2. `src/Text2Image/T2IParamTypes.cs` (core SwarmUI — protected)
-- Added `h264_nvenc-mp4` and `h265_nvenc-mp4` to the `videoFormats` list
-- Updated `VideoFormat` and `VideoExtendFormat` descriptions to mention NVENC
+- Restored `h264_nvenc-mp4`, `h265_nvenc-mp4`, and added `av1_nvenc-mp4` to the `videoFormats` list
+- Updated `VideoFormat` and `VideoExtendFormat` descriptions to mention NVIDIA NVENC (`h264_nvenc-mp4`, `h265_nvenc-mp4`, `av1_nvenc-mp4`)
 
 ### 3. `src/BuiltinExtensions/ComfyUIBackend/ExtraNodes/SwarmComfyExtra/SwarmSaveAnimationWS.py` (core SwarmUI — protected)
-- Added `NVENC_FORMATS = {"h264_nvenc-mp4", "h265_nvenc-mp4"}` constant → `SYSTEM_FFMPEG` used for NVENC formats
-- Added `h264_nvenc-mp4` and `h265_nvenc-mp4` to the format dropdown
-- Added NVENC encoder args (`h264_nvenc` / `hevc_nvenc` with `-preset p4`)
-- **Replaced `subprocess.run(input=raw_images.tobytes())` with `subprocess.Popen` streaming frame-by-frame** — the old approach transferred all frames GPU→CPU in a single `.tobytes()` call (up to **294s** with large models like LTXAV). Streaming each frame individually avoids the peak CPU/RAM bottleneck and lets ffmpeg encode concurrently.
-- Width/height extracted from `images[0]` only (not full batch) to avoid unnecessary transfer
-- **Added `-movflags +faststart` to all MP4 formats** — moves the `moov atom` to the start of the file so browsers can begin playback before the full download. Without this, the generated MP4 has the `moov` at the end, which Firefox refuses to play in the HTML5 `<video>` element (shows "no compatible video format or MIME type"). Applies to: `h264-mp4`, `h265-mp4`, `h264_nvenc-mp4`, `h265_nvenc-mp4`.
+- `NVENC_FORMATS = {"h264_nvenc-mp4", "h265_nvenc-mp4", "av1_nvenc-mp4"}` → uses `SYSTEM_FFMPEG` for NVENC formats
+- Added `h264_nvenc-mp4`, `h265_nvenc-mp4`, and `av1_nvenc-mp4` to `INPUT_TYPES` format dropdown
+- Added full BT.709 color tags (`-color_range pc -colorspace bt709 -color_primaries bt709 -color_trc bt709`) alongside `-movflags +faststart` to all NVENC formats (`h264_nvenc`, `hevc_nvenc`, `av1_nvenc`)
+- **Replaced per-frame NumPy float32 conversion with 16-frame PyTorch `uint8` batch conversion + zero-copy `memoryview(chunk_u8).cast("B")`** streaming directly to `ffmpeg` `stdin` (`errors="replace"` stderr decoding)
+- Width/height read directly from `images.shape` (no frame copy)
+- Keep `-movflags +faststart` on all MP4 formats for immediate browser playback
+
+### 4. ComfyUI `venv` NVML cleanup
+- Uninstalled deprecated `pynvml 13.0.1` redirector package while keeping `nvidia-ml-py 13.590.48` (clean `import torch.cuda` and `import pynvml` with zero `FutureWarning`)
 
 ## Audio support
 
@@ -181,4 +184,5 @@ skip-worktree does not protect against this when branches have diverged. Use the
 | `comfy_node/video_concat_nodes.py` | `VideoConcat` extension | None (separate repo) | `c3b7c3d` |
 | `src/Text2Image/T2IParamTypes.cs` | SwarmUI core | `--skip-worktree` | Uncommitted local |
 | `src/BuiltinExtensions/ComfyUIBackend/ExtraNodes/SwarmComfyExtra/SwarmSaveAnimationWS.py` | SwarmUI core | `--skip-worktree` | Uncommitted local |
-| `src/BuiltinExtensions/ComfyUIBackend/ComfyUIRedirectHelper.cs` | SwarmUI core | `--skip-worktree` | Uncommitted local |
+
+*(Note: `src/BuiltinExtensions/ComfyUIBackend/ComfyUIRedirectHelper.cs` may also carry an unrelated local `--skip-worktree` patch in the SwarmUI repo; it is not part of the NVENC encoding patch.)*

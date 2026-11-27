@@ -42,12 +42,13 @@ To build:
 
 ### Text-to-Video Mode (New)
 
-For Text2Video models (Mochi, LTXV, HunyuanVideo, Wan, Cosmos):
+For Text2Video models:
 
 1. Select a Text2Video model as the main model (not as Video Model)
 2. Set your main prompt - this generates video 1 directly from text
-3. **Required**: Select an Image2Video model in "Extension Model" parameter
-   - Supported: Wan I2V, SVD, Hunyuan I2V, Cosmos I2V, etc.
+3. **Optional for unified models / Required for T2V-only models**: Select an Image2Video model in "Extension Model" parameter
+   - Unified models (LTX-Video, LTX-Video 2, MiniMax H3, HunyuanVideo 1.5, Wan 2.2 5B) automatically reuse the main model and its loaded ComfyUI loader/attention/compile graph if `Extension Model` is left blank
+   - T2V-only models (Mochi, HunyuanVideo 1.0, Wan 2.1 T2V, Cosmos Text2World) require an Image2Video `Extension Model` (Wan I2V, SVD, Hunyuan I2V, Cosmos I2V, etc.)
 4. Add "Section Prompts" for additional videos separated by `|||`
 5. Configure transition settings as needed
 
@@ -71,14 +72,16 @@ Prompts for video sections 2 and beyond, separated by `|||`.
 
 ### Extension Model
 Image-to-video model used to continue video sections beyond the first.
-- **Required** when using a Text2Video model (Mochi, LTXV, HunyuanVideo, Wan, Cosmos)
-- **Optional** when using Image2Video - defaults to the Video Model from Image To Video
-- Supported models: Wan I2V, SVD, Hunyuan I2V, Cosmos I2V, Kandinsky Video, etc.
+- **Optional** when using unified T2V+I2V models (LTX-Video, LTX-Video 2, MiniMax H3, HunyuanVideo 1.5, Wan 2.2 5B) — reuses the main model automatically
+- **Required** when using T2V-only models (Mochi, classic HunyuanVideo, Wan 2.1 T2V, Cosmos Text2World)
+- **Optional** when using Image2Video — defaults to the Video Model from Image To Video
+- Supported models: LTX-Video 1/2, MiniMax H3, Wan I2V/2.2, SVD, Hunyuan I2V/1.5, Cosmos I2V, Kandinsky Video, etc.
 
 ### Section Durations
-Durations in frames for each video section (including the first), separated by commas.
-- Example: `25,30,25` for 3 sections
-- If empty, uses default Video Frames for all sections
+Durations in frames for continuation sections, separated by commas.
+- Video 1's frame count is controlled by `Video Frames` / `Text2Video Frames` (the first value here is kept as a placeholder for video 1 for compatibility, and subsequent values set sections 2, 3, ...)
+- Example: `25,30,25` for 3 sections (uses `30` for section 2 and `25` for section 3)
+- If empty, every continuation section uses the frame count of video 1
 
 ### Final End Image
 Image for the last section of the concatenated video to end on.
@@ -127,17 +130,19 @@ Only works with models that use `LTXVConditioning` (LTX-Video). With other model
 
 A running Ollama and/or llama.cpp server (`llama-server`) on localhost with at least one vision-capable model. Florence 2 is no longer used.
 
-## ComfyUI Nodes
+## ComfyUI Nodes (v2.6.0)
 
-The extension includes custom ComfyUI nodes:
+The extension includes custom ComfyUI nodes (vectorized and CUDA/CPU device-aware):
 
-- `VideoColorMatch`: Match histogram between video sections
+- `VideoColorMatch`: Match per-channel mean/std between video sections (single-pass fused affine transform, NaN-safe statistics)
 - `VideoTemporalBlend`: Temporal smoothing for frame coherence
-- `VideoCrossFadeTransition`: Create crossfade transitions between videos
+- `VideoCrossFadeTransition`: Create vectorized/GPU crossfade transitions between videos and partial-window seam smoothing
 - `VideoBatch`: Batch video frames together
 - `EmptyLatentVideo`: Create empty latent for video generation
-- `VideoCacheCleanup`: Auto-free VRAM/RAM after video processing (unloads models, runs GC)
-- `VideoAutoCaption`: Caption an image with an Ollama / llama.cpp vision model, combine with the prompt and encode with CLIP
+- `AudioCrossFade`: Synchronized multi-channel audio crossfading with overlap trim clamping and 3D/2D contract preservation
+- `VideoFastSave`: Streaming FFmpeg/NVENC video exporter (`h264_nvenc-mp4`, `h265_nvenc-mp4`, `av1_nvenc-mp4`, with MP4 `+faststart` and BT.709 color tags) for manual ComfyUI workflows
+- `VideoCacheCleanup`: Inline cache cleanup node (`unload_models=True, free_memory=True` by default; `only_if_dynamic=True` is used between sections so dynamic `comfy-aimdo` models are detached cleanly without penalizing static models, and full eviction runs before RTX VSR and before final save)
+- `VideoAutoCaption`: Caption an image with an Ollama / llama.cpp vision model, combine with the prompt and encode with CLIP (invalidates ComfyUI cache automatically after server failures)
 
 ## RTX Video Super Resolution
 
@@ -147,16 +152,17 @@ The extension includes custom ComfyUI nodes:
 
 Toggle in the "Video Concatenation" parameter group to enable NVIDIA RTX Video Super Resolution upscaling.
 
-- **Enabled**: Applies 2x upscaling with ULTRA quality settings
+- **Enabled**: Evicts diffusion models via `VideoCacheCleanup(unload_models=True)` to free VRAM, then applies 2x ULTRA upscaling and updates downstream output dimensions (`Width`, `Height`)
 - **Disabled** (default): No upscaling, faster generation
 - **Warning**: RTX VSR is computationally expensive and will significantly increase generation time (frame-by-frame processing)
 - **Recommendation**: Use for final output only, not for previews
 
 ### Parameters
 
-- **resize_type**: "scale by multiplier" (fixed)
-- **scale**: 2x upscaling
-- **quality**: "ULTRA" (maximum quality)
+- **resize_type**: `"scale by multiplier"` (`resize_type.scale: 2.0`)
+- **quality**: `"ULTRA"` (maximum quality)
+- **strength**: `1.0`
+- **image_encoding**: `"8-bit RGB"`
 
 ### Requirements
 
@@ -172,13 +178,19 @@ The concatenated video is saved by SwarmUI's normal video save, which honors `Vi
 
 ```
 src/Extensions/VideoConcat/
-├── VideoConcatExtension.cs      # Main extension class
-├── VideoConcatExtension.csproj  # Project file
-├── VideoConcatenator.cs         # Core concatenation logic
+├── VideoConcatExtension.cs      # Main extension class and parameter registration
+├── VideoConcatenator.cs         # Core concatenation orchestration
+├── VideoModelCapabilities.cs    # Model capability checks, alignment, and model resolution
+├── ContinuationRefiner.cs       # Refiner latent-model upscale mirroring for continuations
 ├── CaptionModels.cs             # Lists Ollama / llama.cpp vision models for Auto Caption
+├── Tests/
+│   ├── VideoConcatTests.csproj  # xUnit test project linked to VideoConcatExtension & SwarmUI
+│   └── VideoConcatTests.cs      # C# unit tests
 ├── comfy_node/
 │   ├── __init__.py              # Python init
-│   └── video_concat_nodes.py    # ComfyUI nodes
+│   ├── video_concat_nodes.py    # ComfyUI nodes
+│   └── tests/
+│       └── test_video_concat_nodes.py
 └── README.md
 ```
 
@@ -190,10 +202,10 @@ src/Extensions/VideoConcat/
 - Integrates with existing SwarmUI video model infrastructure
 
 ### Color Matching
-Uses histogram matching to align brightness and color distribution between sections. The matching is applied with configurable strength to preserve original content.
+Uses per-channel mean and standard deviation matching to align brightness and color distribution between sections. The matching is applied with configurable strength (`constant` across continuations, or `fade_out` when `Final End Image` is set).
 
 ### Temporal Blending
-Applies exponential moving average smoothing between frames to reduce temporal inconsistency and flickering at section boundaries.
+Applies symmetric neighbor-frame smoothing around section seams (`VideoCrossFadeTransition._smooth_seam`) to reduce temporal inconsistency and flickering at section boundaries.
 
 ## Dependencies
 

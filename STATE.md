@@ -1,6 +1,6 @@
 # VideoConcat Extension - Estado Actual
 
-**Última actualización:** 31 de marzo de 2026
+**Última actualización:** 27 de noviembre de 2026 (v2.6.0)
 
 ## Goal
 
@@ -26,10 +26,11 @@ Extensión para SwarmUI que permite concatenar múltiples secciones de video con
 - Las continuaciones usan el mismo modelo
 
 ### Text2Video (nuevo)
-- Seleccionar modelo Text2Video como modelo principal (Mochi, LTXV, HunyuanVideo, Wan, Cosmos)
+- Seleccionar modelo Text2Video como modelo principal (Mochi, LTXV, HunyuanVideo, Wan, Cosmos, MiniMax H3)
 - El primer video se genera directamente desde texto
-- **Requiere** seleccionar un modelo Image2Video en "Extension Model"
-- Las continuaciones usan el Extension Model
+- **Opcional** para modelos unificados T2V+I2V (`LTX-Video`, `LTX-Video 2`, `MiniMax H3`, `HunyuanVideo 1.5`, `Wan 2.2 5B`), que reutilizan automáticamente el modelo principal y su grafo de carga `Base`
+- **Requerido** solo para modelos T2V puros (`Mochi`, `HunyuanVideo 1.0`, `Wan 2.1 T2V`, `Cosmos Text2World`): seleccionar un modelo Image2Video en "Extension Model"
+- Las continuaciones usan el Extension Model (o el modelo principal en familias unificadas)
 
 ## Flujo de Prompts
 
@@ -48,12 +49,14 @@ Ejemplo: `Section Prompts = "A cat running|||A cat jumping"`
 ```
 src/Extensions/VideoConcat/
 ├── VideoConcatExtension.cs      # Registro de extensión y parámetros
-├── VideoConcatenator.cs         # Lógica core de concatenación
-├── CaptionModels.cs            # Lista modelos de visión Ollama / llama.cpp para Auto Caption
-├── README.md                   # Documentación
-├── STATE.md                    # Este archivo
+├── VideoConcatenator.cs         # Orquestación core de concatenación
+├── VideoModelCapabilities.cs    # Capacidades por modelo, alineación y resolución
+├── ContinuationRefiner.cs       # Refiner con upscale latente en continuaciones
+├── CaptionModels.cs             # Lista modelos de visión Ollama / llama.cpp para Auto Caption
+├── README.md                    # Documentación
+├── STATE.md                     # Este archivo
 └── comfy_node/
-    └── video_concat_nodes.py   # Nodos ComfyUI personalizados
+    └── video_concat_nodes.py    # Nodos ComfyUI personalizados
 ```
 
 ## Completado ✅
@@ -74,7 +77,7 @@ src/Extensions/VideoConcat/
 | Parámetro | Tipo | Default | Descripción |
 |-----------|------|---------|-------------|
 | `Section Prompts` | string | "" | Prompts para videos 2+, separados por `\|\|\|` |
-| `Section Durations` | string | "" | Frames por sección (incluye video 1) |
+| `Section Durations` | string | "" | Frames por sección (el 1.er valor es placeholder de vídeo 1; el vídeo 1 usa `Video Frames`/`Text2Video Frames`) |
 | `Final End Image` | Image | null | Imagen en la que termina la última sección |
 | `H3 Guide Frames` | int | 0 | Solo MiniMax H3: frames de la sección anterior anclados al inicio de cada continuación (5, 22, 39...) |
 | `Transition Frames` | int | 12 | Frames para crossfade entre secciones |
@@ -86,7 +89,7 @@ src/Extensions/VideoConcat/
 | `Temporal Blend Strength` | double | 0.5 | Intensidad del blending (0-1) |
 | `Enable Audio Fade` | bool | true | Crossfade de audio en transiciones; desactivado, las secciones se unen con corte seco y sin perder la sincronía |
 | `Audio Crossfade Frames` | int | 8 | Frames de video (convertidos a samples automáticamente) |
-| `Extension Model` | T2IModel | "" | Modelo Image2Video para continuar secciones (requerido para Text2Video) |
+| `Extension Model` | T2IModel | "" | Modelo Image2Video para continuar secciones (opcional en T2V+I2V unificados, requerido en T2V puros) |
 | `Enable Fast Save` | bool | true | Obsoleto y oculto, sin efecto: lo guarda el guardado de vídeo normal de SwarmUI |
 | `Enable RTX Upscale` | bool | false | Aplicar upscaling 2x RTX VSR (computacionalmente costoso) |
 | `Enable Auto Caption` | bool | false | Describe el último frame de cada sección y lo antepone al prompt de la siguiente |
@@ -139,6 +142,27 @@ src/Extensions/VideoConcat/
 - El nodo de keyframes reemplaza los keyframes y las guías se codifican a la resolución base, así que el Refiner latente las rehace sobre el conditioning sin keyframes. `Final End Image` se ancla con otra guía en el frame -1.
 - Pendiente de validar con GPU, sobre todo con el modelo Ref: combinar guías y referencias no es un flujo oficial de ComfyUI.
 
+### RTX Video Super Resolution, Limpieza de Caché y Arquitectura (v2.5.0 → v2.6.0)
+
+- **`RTXVideoSuperResolution` (ComfyUI V3)**: envía `strength: 1.0` e `image_encoding: "8-bit RGB"` además de `resize_type.scale = 2.0` y `quality = "ULTRA"`, actualiza `result.Width` y `result.Height` al 2x redondeado a múltiplo de 8 (`MidpointRounding.ToEven`), e inserta `VideoCacheCleanup(unload_models=true, free_memory=true)` justo antes del upscale para liberar también el allocator CUDA antes de `nvvfx` en GPUs de 16 GB VRAM.
+- **`VideoCacheCleanup` inline y `only_if_dynamic`**: sus valores por defecto en el nodo son `unload_models=True, free_memory=True` (para limpiar dinámicos `comfy-aimdo` y fragmentación CUDA antes de RTX VSR y antes de `True Final Save`). Entre secciones usa `only_if_dynamic=True` para descargar solo cuando hay modelos dinámicos activos, evitando penalizar modelos estáticos que ya caben en VRAM.
+- **Reutilización y refactorización modular**:
+  - `VideoModelCapabilities.cs` concentra compatibilidad (`SupportsDirectI2VContinuation`, `ResolveContinuationModel`, `SupportsEndImage`, `UsesMultiFrameStart`, `SnapH3GuideFrames`, `GetValidTransitionFrames`).
+  - `ContinuationRefiner.cs` concentra el Refiner con upscale latente en continuaciones (reutilizando nodo `"27"` / `NodeHelpers`).
+  - `VideoConcatenator.cs` memoriza `LoadFinalEndImage`, preserva `HasFixedMediaLen` en Wan multiframe, respeta `genInfo.Frames` (alineado H3), cablea `VideoAutoCaption` usando `genInfo.Clip.Path` sobre todos los `LTXVConditioning` de la sección y ajusta los logs detallados a `Logs.Debug`.
+- **`CaptionModels.cs`**: `List()` aplica single-flight (`SemaphoreSlim`) + `Task.WhenAll`, filtra nombres vacíos, permite inyección en tests (`JsonFetcher` / `ResetCache`) y registra el backend fallido en `Logs.Debug`.
+- **Nodos Python `video_concat_nodes.py` v2.6.0**:
+  - `VideoCrossFadeTransition`: vectorizado en GPU/CPU (`torch.empty`, validación de dimensiones `H,W,C`, `dissolve` en dispositivo destino, `_smooth_seam` clonando solo la ventana de costura).
+  - `VideoColorMatch`: `torch.var_mean(..., correction=0)` sin `NaN`, transformación afín fusionada con `torch.addcmul` + `.clamp_`, guardas de batch vacío y `fade_out` de 1 frame.
+  - `VideoTemporalBlend`: preserva el `dtype` de entrada (p. ej. `float16`).
+  - `AudioCrossFade`: preserva contrato 3D `(B, C, T)` (y 2D si las entradas son 2D), remuestrea `audio_b` si cambia `sample_rate`, alinea dispositivo/dtype, acota `trim` y soporta canales no múltiplos.
+  - `VideoFastSave`: streaming por pipe (`Popen`) con drenaje concurrente de `stderr`, `kill()`+`wait()` en timeout, helper `_nvenc_video_args`, recorte RGBA, audio 1D/3D, `RuntimeError` si falla `ffmpeg`, `-movflags +faststart` en MP4 y soporte `av1_nvenc-mp4`.
+  - `VideoAutoCaption`: logging con `logging.getLogger("VideoConcat")` y tiempos de latencia, validación URL anti-SSRF (bloquea link-local y respuestas >1 MiB), timeout 180 s e `IS_CHANGED` para invalidar caché tras fallos de servidor.
+- **Parche core NVENC y entorno**:
+  - `SwarmSaveAnimationWS.py` y `T2IParamTypes.cs` (protegidos con `--skip-worktree`, ver `NVENC_PATCH_NOTES.md`): `h264_nvenc-mp4`/`h265_nvenc-mp4`/`av1_nvenc-mp4`, flags BT.709 full-range y streaming `uint8` + `memoryview`.
+  - Eliminado `pynvml` redirector en el `venv` de ComfyUI dejando `nvidia-ml-py 13.590.48` (0 `FutureWarning`), y verificado enlace PCIe Gen 5 x16 real a `53.44 GB/s` H2D.
+- **Tests conectados al código real**: `Tests/VideoConcatTests.csproj` (C# con cobertura de helpers, `ResolveContinuationModel`, grafos de audio/vídeo, `ReplaceH3KeyframesWithGuide`, `ResolveContinuationRefine` y `CaptionModels.List()`) y `comfy_node/tests/test_video_concat_nodes.py` (Python con pruebas CUDA, HTTP mock, `IS_CHANGED`, `only_if_dynamic` y `VideoFastSave`).
+
 ### Auto Caption (v2.3.0)
 
 - Florence 2 eliminado (ya no se usa `Florence2ModelLoader` / `FL2MODEL`).
@@ -162,11 +186,11 @@ src/Extensions/VideoConcat/
 4. `3141983` - Fix toggle and prompt logic
 5. `ec46789` - Major improvements: crossfade transitions, configurable modes, audio fade
 6. `3272147` - feat: add optional RTX Video Super Resolution upscaling
-7. `pending` - feat: add VideoFastSave with NVENC GPU acceleration
-8. **Pending commit** - fix: VideoFastSave grey colors + duration 0 (rewrite to use imageio_ffmpeg, add NVENC fallback)
-9. **Pending commit** - feat: add VideoCacheCleanup node to auto-free VRAM/RAM after generation
-10. **Pending commit** - fix: LTXV2 audio duration bug in sections with different frame counts
-11. `81bc5cf` - feat: replace Florence 2 auto caption with Ollama / llama.cpp vision models and model selector
+7. `3272147` - feat: add optional RTX Video Super Resolution upscaling
+8. `c3b7c3d` - feat/fix: VideoFastSave NVENC, color tags, BT.709, VideoCacheCleanup & LTXV2 audio duration
+9. `81bc5cf` - feat: replace Florence 2 auto caption with Ollama / llama.cpp vision models and model selector
+10. `ea95bed` - feat: add H3 Guide Frames for MiniMax H3 continuations
+11. `613eea9` - Actualizar VideoConcatenator, STATE y tests
 
 ## Bug Fixes
 
@@ -217,7 +241,7 @@ Como resultado, el audio de la sección anterior (161 frames) se usa para la nue
 - `comfy.model_management.cleanup_models()` — limpia caché de modelos
 - `torch.cuda.empty_cache()` + `gc.collect()` — libera memoria GPU y RAM del sistema
 
-Se añade automáticamente al workflow después del save final (no requiere config del usuario).
+Se añade automáticamente al workflow inline antes del guardado final (`True Final Save`, prioridad 100), además de entre secciones (`only_if_dynamic=True`) y antes de `RTXVideoSuperResolution`.
 
 ## TODO: Audio generativo para vídeo concatenado
 
